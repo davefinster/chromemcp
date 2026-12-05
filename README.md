@@ -94,7 +94,10 @@ The passthrough is a pair rather than one registered tool per DevTools tool,
 so this server's tool list stays stable across chrome-devtools-mcp releases
 and an agent reads the schemas when it needs them. Each session gets its own
 `chrome-devtools-mcp` process on first use, connected over the session's
-DevTools port, and it dies with the session.
+DevTools port, and it dies with the session. A call it has not answered
+within `-devtools-timeout` (2 minutes) fails, and the process is stopped and
+replaced at the next call: it runs its calls one at a time, so one that
+stalled would hold up every later one.
 
 ## How it works
 
@@ -118,6 +121,14 @@ claude.ai ──HTTPS──▶ edge ──▶ chromemcp :8787
   `DevToolsActivePort` file) that the passthrough attaches to. It connects
   over CDP with [chromedp](https://github.com/chromedp/chromedp) and drives
   one tab context per page target.
+- **What waits on something else has a limit of its own.** Over stateless
+  HTTP the server is not told that a client gave up on a call, so the call
+  does not end with it. A wait is therefore bounded where it is made: a
+  passthrough call by `-devtools-timeout`, and a session that must be parked
+  to make room, when it is in the middle of an action, for a minute, after
+  which the new session fails with that session's name. Parking a session
+  kills its `chrome-devtools-mcp` without waiting for it, and the reaper
+  waits for no session: a busy one is left for its next pass.
 - **The snapshot is a script** evaluated in the page (shadow roots and
   same-origin frames included) that lists visible interactive and structural
   elements and keeps the element references on `window`, never in the DOM.
@@ -421,6 +432,7 @@ matter:
 | `-xvnc` | `CHROMEMCP_XVNC` | `Xvnc` on PATH; empty disables headful sessions |
 | `-novnc` | `CHROMEMCP_NOVNC` | `/usr/share/novnc` |
 | `-devtools-mcp` | `CHROMEMCP_DEVTOOLS_MCP` | `chrome-devtools-mcp` on PATH, else `npx -y chrome-devtools-mcp@1.8.0`; empty disables the passthrough |
+| `-devtools-timeout` | `CHROMEMCP_DEVTOOLS_TIMEOUT` | 2m: how long a `devtools_call` may wait for its turn, and then how long it may take before the passthrough's process is stopped |
 | `-sessions-dir` | `CHROMEMCP_SESSIONS_DIR` | `$TMPDIR/chromemcp-sessions` |
 | `-identities-dir` | `CHROMEMCP_IDENTITIES_DIR` | `~/.local/share/chromemcp/identities` |
 | `-viewport` | `CHROMEMCP_VIEWPORT` | `1280x800` |
@@ -645,7 +657,8 @@ chromemcp serve ... -node mac=https://mac.example.ts.net:9310 \
 `mac` is offered in `session_start`'s device list whenever a node is
 configured, and placed on the first node that reports macOS; a node's own
 `-max-running` is its limit, and the server parks the least recently used of
-that node's sessions to make room.
+that node's sessions to make room. One in the middle of an action is waited
+for, for up to a minute; then the new session fails, naming it.
 
 ## Tests
 

@@ -56,6 +56,7 @@ type managerConfig struct {
 	NoSandbox     bool
 	Xvnc          string
 	DevToolsMCP   string
+	DevToolsWait  time.Duration // the most one passthrough call may take (devtools.go); 0 is the default
 	ViewportW     int
 	ViewportH     int
 	IdlePark      time.Duration
@@ -90,6 +91,50 @@ type sessionMeta struct {
 	Tabs       []string `json:"tabs,omitempty"` // URLs open when parked, reopened on resume
 }
 
+// sessionLock is a mutex whose wait can be given up on. A session's lock is
+// held for as long as an action on it runs, which is as long as an agent
+// asked a wait to last; so what wants the lock on another session's behalf
+// (makeRoom, the reaper) must be able to stop waiting, or not wait at all.
+// The zero value is unlocked. Waiters get it in the order they asked.
+type sessionLock struct {
+	once sync.Once
+	sem  chan struct{}
+}
+
+func (l *sessionLock) ch() chan struct{} {
+	l.once.Do(func() { l.sem = make(chan struct{}, 1) })
+	return l.sem
+}
+
+func (l *sessionLock) Lock() { l.ch() <- struct{}{} }
+
+func (l *sessionLock) Unlock() {
+	select {
+	case <-l.ch():
+	default:
+		panic("chromemcp: unlock of an unlocked session")
+	}
+}
+
+func (l *sessionLock) TryLock() bool {
+	select {
+	case l.ch() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// LockContext locks, or gives up with ctx's error when ctx ends first.
+func (l *sessionLock) LockContext(ctx context.Context) error {
+	select {
+	case l.ch() <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 type session struct {
 	mgr  *manager
 	dir  string
@@ -97,7 +142,7 @@ type session struct {
 
 	// mu serializes every operation on the session: Chrome is driven one
 	// action at a time, and the tab table is only touched under it.
-	mu sync.Mutex
+	mu sessionLock
 
 	chrome     chromeHandle // a local chromeProc, or a remoteChrome on a node
 	disp       *display
@@ -374,10 +419,13 @@ func (m *manager) start(ctx context.Context, o startOptions) (*session, error) {
 		return nil, err
 	}
 
-	m.makeRoom(id, s.meta.Node)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.launch(ctx); err != nil {
+	err = m.makeRoom(ctx, id, s.meta.Node)
+	if err == nil {
+		err = s.launch(ctx)
+	}
+	if err != nil {
 		if node != nil {
 			node.remove(context.Background(), id)
 		}
@@ -460,7 +508,9 @@ func (m *manager) running(ctx context.Context, id string) (*session, error) {
 	if s.isRunning() {
 		return s, nil
 	}
-	m.makeRoom(id, s.meta.Node)
+	if err := m.makeRoom(ctx, id, s.meta.Node); err != nil {
+		return nil, fmt.Errorf("resuming session %s: %w", id, err)
+	}
 	if err := s.launch(ctx); err != nil {
 		return nil, fmt.Errorf("resuming session %s: %w", id, err)
 	}
@@ -468,17 +518,31 @@ func (m *manager) running(ctx context.Context, id string) (*session, error) {
 	return s, nil
 }
 
+// makeRoomWait is the longest a Chrome about to start waits for the one
+// that has to be parked first to finish what it is doing.
+const makeRoomWait = time.Minute
+
 // makeRoom parks least-recently-used sessions until one more Chrome fits
 // on the machine it will run on: under MaxRunning here, or under a node's
 // own limit there. keep is the session about to run and is never parked.
-func (m *manager) makeRoom(keep, node string) {
+//
+// A session in the middle of an action cannot be parked until the action
+// ends, so one that is free is parked in preference; when every one is
+// busy the least recently used is waited for, until ctx ends or
+// makeRoomWait passes. Then the call fails, with the session named: the
+// caller can try again or start elsewhere, and a session that never
+// frees up takes nothing else down with it.
+func (m *manager) makeRoom(ctx context.Context, keep, node string) error {
 	limit := m.cfg.MaxRunning
 	if n := m.node(node); n != nil {
 		limit = n.maxRunning()
 	}
 	if limit <= 0 {
-		return
+		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, makeRoomWait)
+	defer cancel()
+	began := time.Now()
 	for {
 		var running []*session
 		m.mu.Lock()
@@ -489,13 +553,31 @@ func (m *manager) makeRoom(keep, node string) {
 		}
 		m.mu.Unlock()
 		if len(running) < limit {
-			return
+			return nil
 		}
 		sort.Slice(running, func(i, j int) bool { return running[i].lastUsed.Load() < running[j].lastUsed.Load() })
-		victim := running[0]
-		logf("session %s: parking to make room (at most %d running%s)", victim.meta.ID, limit, nodeSuffix(node))
-		victim.mu.Lock()
-		victim.park()
+		var victim *session
+		for _, s := range running {
+			if s.mu.TryLock() {
+				victim = s
+				break
+			}
+		}
+		if victim == nil {
+			victim = running[0]
+			logf("session %s: busy; waiting to park it to make room (at most %d running%s)", victim.meta.ID, limit, nodeSuffix(node))
+			if err := victim.mu.LockContext(ctx); err != nil {
+				waited := time.Since(began).Round(time.Second)
+				logf("session %s: still busy after %s; not parked", victim.meta.ID, waited)
+				return fmt.Errorf("no room for another Chrome%s (at most %d running): session %s has to be parked first, "+
+					"and it is in the middle of an action that did not end in %s. Try again shortly, session_stop it, or start on another device",
+					nodeSuffix(node), limit, victim.meta.ID, waited)
+			}
+		}
+		if victim.isRunning() {
+			logf("session %s: parking to make room (at most %d running%s)", victim.meta.ID, limit, nodeSuffix(node))
+			victim.park()
+		}
 		victim.mu.Unlock()
 	}
 }
@@ -518,6 +600,13 @@ func (m *manager) remove(id string) error {
 		return err
 	}
 	s.mu.Lock()
+	return m.discard(s)
+}
+
+// discard deletes a session whose lock the caller holds, and releases the
+// lock.
+func (m *manager) discard(s *session) error {
+	id := s.meta.ID
 	s.park()
 	s.mu.Unlock()
 	m.mu.Lock()
@@ -550,22 +639,34 @@ func (m *manager) reaper(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		for _, s := range m.list() {
-			idle := time.Since(time.Unix(0, s.lastUsed.Load()))
-			if m.cfg.MaxAge > 0 && idle > m.cfg.MaxAge && s.viewers.Load() == 0 {
-				logf("session %s: unused for %s, deleting", s.meta.ID, idle.Round(time.Minute))
-				m.remove(s.meta.ID)
-				continue
-			}
-			if m.cfg.IdlePark > 0 && idle > m.cfg.IdlePark && s.viewers.Load() == 0 {
-				s.mu.Lock()
-				if s.isRunning() {
-					logf("session %s: idle for %s, parking", s.meta.ID, idle.Round(time.Minute))
-					s.park()
-				}
-				s.mu.Unlock()
-			}
+		m.reap()
+	}
+}
+
+// reap is one pass of the reaper. It waits for no session: one whose lock
+// is held is in the middle of something, so it is neither idle nor unused
+// whatever its clock says, and waiting for it would leave every other
+// session unparked and undeleted for as long as that took.
+func (m *manager) reap() {
+	for _, s := range m.list() {
+		idle := time.Since(time.Unix(0, s.lastUsed.Load()))
+		old := m.cfg.MaxAge > 0 && idle > m.cfg.MaxAge
+		if !old && (m.cfg.IdlePark <= 0 || idle <= m.cfg.IdlePark) {
+			continue
 		}
+		if s.viewers.Load() != 0 || !s.mu.TryLock() {
+			continue
+		}
+		if old {
+			logf("session %s: unused for %s, deleting", s.meta.ID, idle.Round(time.Minute))
+			m.discard(s)
+			continue
+		}
+		if s.isRunning() {
+			logf("session %s: idle for %s, parking", s.meta.ID, idle.Round(time.Minute))
+			s.park()
+		}
+		s.mu.Unlock()
 	}
 }
 

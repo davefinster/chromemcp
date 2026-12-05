@@ -1750,7 +1750,7 @@ func (a *mcpApp) devtoolsFor(ctx context.Context, sessionID string) (*devtoolsCl
 	defer s.mu.Unlock()
 	s.touch()
 	if s.devtools == nil {
-		s.devtools = newDevToolsClient(a.mgr.cfg.DevToolsMCP, s.chrome.debugPort(), a.mgr.cfg.Verbose)
+		s.devtools = newDevToolsClient(s.meta.ID, a.mgr.cfg.DevToolsMCP, s.chrome.debugPort(), a.mgr.cfg.DevToolsWait, a.mgr.cfg.Verbose)
 	}
 	s.syncTabs(ctx)
 	u, _ := s.pageInfo()

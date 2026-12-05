@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,32 +23,92 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// defaultDevToolsTimeout is how long one passthrough call may take, and how
+// long it may wait for its turn before that.
+const defaultDevToolsTimeout = 2 * time.Minute
+
+// errDevToolsClosed is what a call gets when its session's Chrome was closed
+// under it.
+var errDevToolsClosed = errors.New("the session's Chrome was closed (parked, stopped or deleted) while chrome-devtools-mcp was working on it")
+
+// devtoolsClient is one session's chrome-devtools-mcp process.
+//
+// Nothing here may wait on that process without a limit. It is somebody
+// else's program driving a browser, and it can stop answering; and the
+// context a tool call arrives with does not end when the client that made
+// the call gives up (a stateless HTTP server is told nothing of that). So
+// every call carries its own deadline, and close never waits on a call: it
+// kills the process, which is also what ends the call.
 type devtoolsClient struct {
+	label   string // the session, for the log
 	cmdline string
 	port    int
+	timeout time.Duration
 	verbose bool
 
-	mu      sync.Mutex
+	// gate admits one call at a time, as chrome-devtools-mcp runs them. A
+	// channel, so that a call waiting its turn can give up; close does not
+	// take it.
+	gate chan struct{}
+
+	mu      sync.Mutex // guards the fields below; never held across a wait
 	session *mcp.ClientSession
 	cmd     *exec.Cmd
 	tools   []*mcp.Tool
+	closed  bool
 }
 
-// splitCommand for the passthrough: the configured command line is a
-// program and its arguments, space-separated (no quoting needed for the
-// forms this takes: a path, or "npx -y chrome-devtools-mcp@x.y.z").
-func newDevToolsClient(cmdline string, port int, verbose bool) *devtoolsClient {
-	return &devtoolsClient{cmdline: cmdline, port: port, verbose: verbose}
+// newDevToolsClient is the passthrough of the session called label, to the
+// Chrome whose DevTools port is port. The command line is a program and its
+// arguments, space-separated (no quoting needed for the forms this takes: a
+// path, or "npx -y chrome-devtools-mcp@x.y.z").
+func newDevToolsClient(label, cmdline string, port int, timeout time.Duration, verbose bool) *devtoolsClient {
+	if timeout <= 0 {
+		timeout = defaultDevToolsTimeout
+	}
+	return &devtoolsClient{label: label, cmdline: cmdline, port: port, timeout: timeout, verbose: verbose,
+		gate: make(chan struct{}, 1)}
 }
 
-// connect starts the subprocess if it is not running. Caller holds dc.mu.
-func (dc *devtoolsClient) connect(ctx context.Context) error {
-	if dc.session != nil {
+// enter takes the call's turn. It gives up when ctx ends, or when the
+// client's timeout has passed and the turn has still not come.
+func (dc *devtoolsClient) enter(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, dc.timeout)
+	defer cancel()
+	select {
+	case dc.gate <- struct{}{}:
 		return nil
+	case <-ctx.Done():
+		if dc.isClosed() {
+			return errDevToolsClosed
+		}
+		return fmt.Errorf("chrome-devtools-mcp is still busy with an earlier call on this session; try again shortly")
+	}
+}
+
+func (dc *devtoolsClient) leave() { <-dc.gate }
+
+func (dc *devtoolsClient) isClosed() bool {
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	return dc.closed
+}
+
+// connect returns the subprocess's session and tools, starting it if it is
+// not running. The caller has the gate.
+func (dc *devtoolsClient) connect(ctx context.Context) (*mcp.ClientSession, []*mcp.Tool, error) {
+	dc.mu.Lock()
+	sess, tools, closed := dc.session, dc.tools, dc.closed
+	dc.mu.Unlock()
+	if closed {
+		return nil, nil, errDevToolsClosed
+	}
+	if sess != nil {
+		return sess, tools, nil
 	}
 	parts := strings.Fields(dc.cmdline)
 	if len(parts) == 0 {
-		return fmt.Errorf("no chrome-devtools-mcp command configured")
+		return nil, nil, fmt.Errorf("no chrome-devtools-mcp command configured")
 	}
 	args := append(parts[1:],
 		"--browserUrl", fmt.Sprintf("http://127.0.0.1:%d", dc.port),
@@ -65,54 +126,84 @@ func (dc *devtoolsClient) connect(ctx context.Context) error {
 	defer cancel()
 	sess, err := client.Connect(cctx, &mcp.CommandTransport{Command: cmd}, nil)
 	if err != nil {
-		return fmt.Errorf("starting chrome-devtools-mcp (%s): %w", dc.cmdline, err)
+		return nil, nil, fmt.Errorf("starting chrome-devtools-mcp (%s): %w", dc.cmdline, err)
 	}
 	res, err := sess.ListTools(cctx, nil)
 	if err != nil {
-		sess.Close()
-		return fmt.Errorf("listing chrome-devtools-mcp tools: %w", err)
+		endPassthrough(sess, cmd)
+		return nil, nil, fmt.Errorf("listing chrome-devtools-mcp tools: %w", err)
+	}
+	dc.mu.Lock()
+	if dc.closed {
+		// Closed while this was starting: nothing is left to stop it later.
+		dc.mu.Unlock()
+		endPassthrough(sess, cmd)
+		return nil, nil, errDevToolsClosed
 	}
 	dc.session, dc.cmd, dc.tools = sess, cmd, res.Tools
-	return nil
+	dc.mu.Unlock()
+	return sess, res.Tools, nil
 }
 
 func (dc *devtoolsClient) listTools(ctx context.Context) ([]*mcp.Tool, error) {
-	dc.mu.Lock()
-	defer dc.mu.Unlock()
-	if err := dc.connect(ctx); err != nil {
+	if err := dc.enter(ctx); err != nil {
 		return nil, err
 	}
-	return dc.tools, nil
+	defer dc.leave()
+	ctx, cancel := context.WithTimeout(ctx, dc.timeout)
+	defer cancel()
+	_, tools, err := dc.connect(ctx)
+	return tools, err
 }
 
 // call forwards one tool call. A page-scoped tool called without a pageId
 // is routed to the page at currentURL (this server's current tab). A dead
-// subprocess is restarted once.
-func (dc *devtoolsClient) call(ctx context.Context, name string, args map[string]any, currentURL string) (*mcp.CallToolResult, error) {
+// subprocess is restarted once. One that has not answered when the timeout
+// passes is stopped, and the call fails saying so: its state cannot be
+// known, and it runs its calls one at a time, so every later call would
+// wait behind this one.
+func (dc *devtoolsClient) call(parent context.Context, name string, args map[string]any, currentURL string) (*mcp.CallToolResult, error) {
 	if args == nil {
 		args = map[string]any{} // the server wants an object, not nothing
 	}
-	dc.mu.Lock()
-	defer dc.mu.Unlock()
+	if err := dc.enter(parent); err != nil {
+		return nil, err
+	}
+	defer dc.leave()
+	// The time a call is allowed starts when it has its turn: one that
+	// waited behind another is owed as long as that one had.
+	ctx, cancel := context.WithTimeout(parent, dc.timeout)
+	defer cancel()
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := dc.connect(ctx); err != nil {
+		sess, tools, err := dc.connect(ctx)
+		if err != nil {
 			return nil, err
 		}
-		if _, given := args["pageId"]; !given && currentURL != "" && dc.wantsPageID(name) {
-			if id, ok := dc.pageIDFor(ctx, currentURL); ok {
+		if _, given := args["pageId"]; !given && currentURL != "" && wantsPageID(tools, name) {
+			if id, ok := pageIDFor(ctx, sess, currentURL); ok {
 				args["pageId"] = id
 			}
 		}
-		res, err := dc.session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 		if err == nil {
 			return res, nil
 		}
-		if ctx.Err() != nil {
-			return nil, err
+		if dc.isClosed() {
+			return nil, errDevToolsClosed
 		}
-		// Connection-level failure: drop the session and try a fresh one.
+		if parent.Err() != nil {
+			return nil, err // the caller's own end, not the subprocess's doing
+		}
+		if ctx.Err() != nil {
+			dc.drop(sess)
+			logf("session %s: chrome-devtools-mcp did not answer %s within %s; stopped it", dc.label, name, dc.timeout)
+			return nil, fmt.Errorf("chrome-devtools-mcp did not answer %s within %s, so its process was stopped. "+
+				"The next devtools call starts a new one, without what the old one had collected (network requests, console messages). "+
+				"The session and the browser_* tools are unaffected; if this call stalls again, do without it on this session", name, dc.timeout)
+		}
+		// Connection-level failure: drop the subprocess and try a fresh one.
 		if strings.Contains(err.Error(), "closed") || strings.Contains(err.Error(), "EOF") || strings.Contains(err.Error(), "broken pipe") {
-			dc.reset()
+			dc.drop(sess)
 			continue
 		}
 		return nil, err
@@ -120,26 +211,48 @@ func (dc *devtoolsClient) call(ctx context.Context, name string, args map[string
 	return nil, fmt.Errorf("chrome-devtools-mcp did not answer")
 }
 
-func (dc *devtoolsClient) reset() {
-	if dc.session != nil {
-		dc.session.Close()
+// drop stops the subprocess, if it is still the one sess belongs to, so
+// that the next call starts another.
+func (dc *devtoolsClient) drop(sess *mcp.ClientSession) {
+	dc.mu.Lock()
+	if dc.session != sess {
+		dc.mu.Unlock()
+		return
 	}
-	if dc.cmd != nil && dc.cmd.Process != nil {
-		dc.cmd.Process.Kill()
-	}
+	cmd := dc.cmd
 	dc.session, dc.cmd, dc.tools = nil, nil, nil
+	dc.mu.Unlock()
+	endPassthrough(sess, cmd)
 }
 
+// close stops the subprocess for good: a call in flight fails, and none
+// starts another. It returns at once whatever the subprocess is doing --
+// parking a session begins here, with the session's lock held.
 func (dc *devtoolsClient) close() {
 	dc.mu.Lock()
-	defer dc.mu.Unlock()
-	dc.reset()
+	sess, cmd := dc.session, dc.cmd
+	dc.session, dc.cmd, dc.tools, dc.closed = nil, nil, nil, true
+	dc.mu.Unlock()
+	endPassthrough(sess, cmd)
+}
+
+// endPassthrough stops a chrome-devtools-mcp process without waiting for
+// it. The kill comes first: closing the MCP session waits for the calls in
+// flight, and a stalled one ends only when the process does. The close then
+// reaps the process, on a goroutine of its own.
+func endPassthrough(sess *mcp.ClientSession, cmd *exec.Cmd) {
+	if cmd != nil && cmd.Process != nil {
+		cmd.Process.Kill()
+	}
+	if sess != nil {
+		go sess.Close()
+	}
 }
 
 // wantsPageID reports whether a tool's input schema has a pageId property
 // (chrome-devtools-mcp's page-scoped tools, with its page-id routing on).
-func (dc *devtoolsClient) wantsPageID(name string) bool {
-	for _, t := range dc.tools {
+func wantsPageID(tools []*mcp.Tool, name string) bool {
+	for _, t := range tools {
 		if t.Name != name || t.InputSchema == nil {
 			continue
 		}
@@ -163,9 +276,8 @@ var pageLineRe = regexp.MustCompile(`(?m)^(\d+): .*\((\S+)\)`)
 
 // pageIDFor asks chrome-devtools-mcp for its page list and returns the id
 // of the page at url, so a call can be routed to this server's current tab.
-// Caller holds dc.mu.
-func (dc *devtoolsClient) pageIDFor(ctx context.Context, url string) (int, bool) {
-	res, err := dc.session.CallTool(ctx, &mcp.CallToolParams{Name: "list_pages", Arguments: map[string]any{}})
+func pageIDFor(ctx context.Context, sess *mcp.ClientSession, url string) (int, bool) {
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "list_pages", Arguments: map[string]any{}})
 	if err != nil || res.IsError {
 		return 0, false
 	}

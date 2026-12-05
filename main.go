@@ -199,6 +199,7 @@ func serve(args []string) int {
 		xvncPath    = fs.String("xvnc", defaultXvnc(), "the Xvnc binary (TigerVNC) headful sessions run on; empty disables headful sessions (env CHROMEMCP_XVNC)")
 		novncDir    = fs.String("novnc", env("CHROMEMCP_NOVNC", "/usr/share/novnc"), "the noVNC web client directory served under /view/ (env CHROMEMCP_NOVNC)")
 		devtoolsCmd = fs.String("devtools-mcp", defaultDevToolsMCP(), "command that runs chrome-devtools-mcp over stdio; empty disables the passthrough (env CHROMEMCP_DEVTOOLS_MCP)")
+		devtoolsTO  = fs.Duration("devtools-timeout", envDuration("CHROMEMCP_DEVTOOLS_TIMEOUT", defaultDevToolsTimeout), "how long one devtools_call may take before chrome-devtools-mcp is taken to have stalled and its process is stopped (env CHROMEMCP_DEVTOOLS_TIMEOUT)")
 		viewport    = fs.String("viewport", env("CHROMEMCP_VIEWPORT", "1280x800"), "default page viewport WxH for new sessions (env CHROMEMCP_VIEWPORT)")
 
 		idlePark   = fs.Duration("idle-park", envDuration("CHROMEMCP_IDLE_PARK", 30*time.Minute), "close Chrome for a session idle this long, keeping its profile so it can be resumed (0 disables)")
@@ -306,6 +307,7 @@ func serve(args []string) int {
 		NoSandbox:     *noSandbox,
 		Xvnc:          *xvncPath,
 		DevToolsMCP:   *devtoolsCmd,
+		DevToolsWait:  *devtoolsTO,
 		ViewportW:     w,
 		ViewportH:     h,
 		IdlePark:      *idlePark,
