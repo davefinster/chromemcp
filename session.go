@@ -135,6 +135,18 @@ func (l *sessionLock) LockContext(ctx context.Context) error {
 	}
 }
 
+// lock takes the session's lock for a tool call. This wait has no limit of
+// its own, and it is where calls collect behind one that does not end, so a
+// call that has to wait says so in the call log (calllog.go) for as long as
+// it does.
+func (s *session) lock(ctx context.Context) {
+	if !s.mu.TryLock() {
+		stage(ctx, "waiting for the session, which is busy")
+		s.mu.Lock()
+	}
+	stage(ctx, "working")
+}
+
 type session struct {
 	mgr  *manager
 	dir  string
@@ -383,6 +395,7 @@ func (m *manager) start(ctx context.Context, o startOptions) (*session, error) {
 	}
 
 	id := newSessionID()
+	callSession(ctx, id)
 	dir := filepath.Join(m.cfg.SessionsDir, id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
@@ -398,6 +411,7 @@ func (m *manager) start(ctx context.Context, o startOptions) (*session, error) {
 	}
 	s.lastUsed.Store(now.UnixNano())
 	if o.Identity != "" {
+		stage(ctx, "copying identity %s into the session", o.Identity)
 		if err := m.identities.seed(o.Identity, s.dir); err != nil {
 			os.RemoveAll(dir)
 			return nil, fmt.Errorf("seeding profile from identity %q: %w", o.Identity, err)
@@ -405,6 +419,7 @@ func (m *manager) start(ctx context.Context, o startOptions) (*session, error) {
 		// On a node the profile is Chrome's there: send it, and keep only
 		// the cookie jar here, which is the server's to import at launch.
 		if node != nil {
+			stage(ctx, "sending the profile to node %s", node.name)
 			err := node.pushProfile(ctx, id, s.profileDir())
 			os.RemoveAll(s.profileDir())
 			if err != nil {
@@ -503,7 +518,7 @@ func (m *manager) running(ctx context.Context, id string) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
+	s.lock(ctx)
 	defer s.mu.Unlock()
 	if s.isRunning() {
 		return s, nil
@@ -566,6 +581,7 @@ func (m *manager) makeRoom(ctx context.Context, keep, node string) error {
 		if victim == nil {
 			victim = running[0]
 			logf("session %s: busy; waiting to park it to make room (at most %d running%s)", victim.meta.ID, limit, nodeSuffix(node))
+			stage(ctx, "waiting for session %s, which is busy, to park it and make room", victim.meta.ID)
 			if err := victim.mu.LockContext(ctx); err != nil {
 				waited := time.Since(began).Round(time.Second)
 				logf("session %s: still busy after %s; not parked", victim.meta.ID, waited)
@@ -576,6 +592,7 @@ func (m *manager) makeRoom(ctx context.Context, keep, node string) error {
 		}
 		if victim.isRunning() {
 			logf("session %s: parking to make room (at most %d running%s)", victim.meta.ID, limit, nodeSuffix(node))
+			stage(ctx, "parking session %s to make room", victim.meta.ID)
 			victim.park()
 		}
 		victim.mu.Unlock()
@@ -775,6 +792,8 @@ func (s *session) state() string {
 // launch starts the display (headful) and Chrome, connects, and adopts the
 // tabs Chrome opened. Caller holds s.mu.
 func (s *session) launch(ctx context.Context) error {
+	stage(ctx, "starting its Chrome%s", nodeSuffix(s.meta.Node))
+	defer stage(ctx, "working")
 	if s.chrome != nil || s.disp != nil {
 		// A Chrome that died on its own leaves its display and contexts
 		// behind; clear them before starting over.

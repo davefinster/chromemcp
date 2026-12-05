@@ -331,7 +331,8 @@ func serve(args []string) int {
 	}
 	go mgr.reaper(ctx)
 
-	app := &mcpApp{mgr: mgr, guidance: text}
+	app := &mcpApp{mgr: mgr, guidance: text, calls: newCallLog()}
+	go dumpOnSignal(ctx, app.dumpState)
 	if text != "" {
 		logf("deployment guidance for agents: %d characters", len(text))
 	}

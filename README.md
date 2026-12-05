@@ -491,6 +491,67 @@ An agent must never be handed a password, and Google's sign-in (passkeys,
 Sessions started from an identity work on a *copy*: nothing they do changes
 the identity unless it is saved again.
 
+### What it logs
+
+The server writes to stderr: what happens to sessions (started, parked,
+resumed, deleted), and every tool call, as it begins and as it ends.
+
+```
+chromemcp: call 41 began: browser_navigate session=s-d1f08856 url=https://shop.example/cart?…
+chromemcp: call 41 ended after 2.31s: browser_navigate session=s-d1f08856: ok (1204 chars, 88 kB image), t1 at https://shop.example/cart?…
+chromemcp: call 42 began: devtools_call session=s-d1f08856 arguments={verbose=true} tool=take_snapshot
+chromemcp: call 42 still running after 1m0s: devtools_call session=s-d1f08856: waiting for chrome-devtools-mcp to answer take_snapshot (for 1m0s), at https://shop.example/cart?…
+chromemcp: call 43 began: browser_click session=s-d1f08856 ref=e12
+chromemcp: call 43 abandoned after 4m0s: browser_click session=s-d1f08856: its client stopped waiting and the call goes on: waiting for the session, which is busy (for 4m0s)
+```
+
+A session's id finds everything that was asked of it, in order, and
+`call 42 ` finds one call from beginning to end.
+
+- **began** is written before the tool does anything, so a call that never
+  ends is in the log too. That is the call worth finding.
+- **still running** comes after a minute, then at 3, 7 and 15 minutes, then
+  every 15, and says what the call is waiting for: the session (another
+  call has it), `chrome-devtools-mcp` (and for which tool), a session to
+  park, a Chrome to start.
+- **abandoned** means the client stopped waiting: it gave up, as claude.ai
+  does after four minutes, or its connection dropped. The call is not
+  cancelled by that (see "How it works"), so whatever it does afterwards,
+  nobody who is still there asked for.
+- **ended** gives the outcome: `ok` with the size of the answer, or
+  `failed:` with the error, and the tab the call worked on and where that
+  tab was.
+
+**What is left out.** Sessions carry their owner's logins, and a log
+outlives them, so it says where a session went and what was done there,
+never what was said:
+
+- A URL is its scheme, host and path. `?…` and `#…` stand where a query and
+  a fragment were. A part of the path that looks generated and not written
+  (a document's id, a reset link's token, an email address) is `<id>`.
+- Typed text, the words a click or a wait looks for, a chosen option, a
+  script, a file's content, a label and a note are given by length:
+  `text=<12 chars>`. A file's name is its extension (`*.pdf`). A key is
+  named (`Enter`, `Control+a`) unless pressing it types a character.
+- Refs, tabs, selectors, numbers and flags are shown as given, and so are
+  the names of devices, modes and identities. A selector is the one thing
+  shown that an agent writes freely: `input[value="…"]` would be logged
+  with its value.
+- An argument the list in `calllog.go` does not name is given by length, so
+  a new tool's arguments stay out until someone decides otherwise.
+- An answer is never logged, only its size. An error is, in 300 characters,
+  with the same done to it: an argument it quotes back is replaced, its
+  URLs are cut down, and where it goes on to quote the page (what a script
+  threw, a select's options) or to list the session's files, it stops.
+  Page titles are not logged.
+
+**When it has stopped answering**, `kill -USR1` makes the server (or a
+node) write a dump to the same log and carry on: the calls in flight with
+what each is waiting for, the sessions, and every goroutine's stack with
+how long it has been blocked. Each line begins `chromemcp: dump N:`, so a
+dump can be picked out of a log again. In a container the server is
+process 1: `kubectl exec <pod> -c mcp -- sh -c 'kill -USR1 1'`.
+
 ## Container
 
 `ghcr.io/davefinster/chromemcp`, built for amd64 and arm64 by
@@ -664,8 +725,9 @@ for, for up to a minute; then the new session fails, naming it.
 
 `go test ./...` runs the OAuth stack against a fake authorization server,
 the identity store and profile copy, the snapshot rendering, key and flag
-parsing, the device profiles, the view handler, and the tool registry over
-an in-memory transport. With a Chrome on PATH it also runs
+parsing, the device profiles, the view handler, the call log (every tool is
+called with marked arguments, and none that the log is to leave out may
+appear in it), and the tool registry over an in-memory transport. With a Chrome on PATH it also runs
 `TestBrowserIntegration`: a real headless session against a local test page
 — navigate, snapshot, type, submit, select, click through a label,
 scroll-into-view, screenshots, park and resume with cookies and tabs,

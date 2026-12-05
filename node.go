@@ -235,6 +235,7 @@ func node(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go dumpOnSignal(ctx, nil)
 	go ns.reaper(ctx)
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {

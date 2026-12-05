@@ -78,7 +78,7 @@ func (m *manager) withTab(ctx context.Context, sessionID, tabRef string, fn func
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
+	s.lock(ctx)
 	defer s.mu.Unlock()
 	s.touch()
 	if !s.isRunning() {

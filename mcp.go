@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -74,6 +75,7 @@ anywhere else. timezone and locale are set per session the same way.`
 type mcpApp struct {
 	mgr   *manager
 	views *viewHandler
+	calls *callLog
 	// guidance is what whoever runs this server wants agents to know about
 	// it -- the setups to prefer, the identities to use for what (-guidance).
 	guidance string
@@ -154,12 +156,38 @@ func (a *mcpApp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// dumpState is the server's part of a dump (dump.go): the calls in flight,
+// then the sessions.
+func (a *mcpApp) dumpState(w io.Writer) {
+	calls := a.calls.inFlight()
+	fmt.Fprintf(w, "calls in flight: %d\n", len(calls))
+	for _, line := range calls {
+		fmt.Fprintf(w, "  %s\n", line)
+	}
+	sessions := a.mgr.list()
+	fmt.Fprintf(w, "sessions: %d\n", len(sessions))
+	for _, s := range sessions {
+		state := s.state()
+		if s.mu.TryLock() {
+			s.mu.Unlock()
+		} else {
+			state += ", busy"
+		}
+		fmt.Fprintf(w, "  %s: %s, %s%s, last used %s ago, %d watching\n", s.meta.ID, state, s.meta.Mode, s.meta.deviceSuffix(),
+			time.Since(time.Unix(0, s.lastUsed.Load())).Round(time.Second), s.viewers.Load())
+	}
+}
+
 func newMCPServer(app *mcpApp, logger *slog.Logger) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "chromemcp",
 		Title:   "Chrome browser sessions",
 		Version: version,
 	}, &mcp.ServerOptions{Instructions: app.instructions(), Logger: logger})
+	if app.calls == nil {
+		app.calls = newCallLog()
+	}
+	server.AddReceivingMiddleware(app.calls.middleware)
 	app.register(server)
 	return server
 }
@@ -169,7 +197,7 @@ func newHTTPHandler(server *mcp.Server, oauthCfg *oauthConfig, logger *slog.Logg
 	if oauthCfg != nil {
 		sopts.DisableLocalhostProtection = true
 	}
-	handler := http.Handler(mcp.NewStreamableHTTPHandler(
+	handler := rememberRequest(mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return server }, sopts))
 	if oauthCfg != nil {
 		return newOAuthHandler(context.Background(), oauthCfg, handler)
@@ -764,7 +792,7 @@ func (a *mcpApp) sessionStop(ctx context.Context, req *mcp.CallToolRequest, in s
 	if err != nil {
 		return nil, nil, err
 	}
-	s.mu.Lock()
+	s.lock(ctx)
 	was := s.isRunning()
 	s.park()
 	s.mu.Unlock()
@@ -776,6 +804,7 @@ func (a *mcpApp) sessionStop(ctx context.Context, req *mcp.CallToolRequest, in s
 }
 
 func (a *mcpApp) sessionDelete(ctx context.Context, req *mcp.CallToolRequest, in sessionIn) (*mcp.CallToolResult, any, error) {
+	stage(ctx, "deleting the session, once it is free")
 	if err := a.mgr.remove(in.SessionID); err != nil {
 		return nil, nil, err
 	}
@@ -793,7 +822,7 @@ func (a *mcpApp) sessionView(ctx context.Context, req *mcp.CallToolRequest, in s
 	if err != nil {
 		return nil, nil, err
 	}
-	s.mu.Lock()
+	s.lock(ctx)
 	onDisplay := s.disp != nil
 	s.mu.Unlock()
 	// A headful session here is on an Xvnc display, shown through noVNC. Any
@@ -852,7 +881,7 @@ func (a *mcpApp) identitySave(ctx context.Context, req *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, nil, err
 	}
-	s.mu.Lock()
+	s.lock(ctx)
 	defer s.mu.Unlock()
 	s.touch()
 	wasRunning := s.isRunning()
@@ -1058,6 +1087,7 @@ func (a *mcpApp) fileDelete(ctx context.Context, req *mcp.CallToolRequest, in fi
 // screenshot to a result.
 func (a *mcpApp) finish(ctx context.Context, s *session, t *tab, r *result, shot bool, o screenshotOpts) error {
 	r.lines = append([]string{s.header(ctx, t)}, r.lines...)
+	callWhere(ctx, t.alias, s.meta.LastURL)
 	s.footer(r, t)
 	if !shot {
 		return nil
@@ -1654,7 +1684,7 @@ func (a *mcpApp) tabs(ctx context.Context, req *mcp.CallToolRequest, in sessionI
 	if err != nil {
 		return nil, nil, err
 	}
-	s.mu.Lock()
+	s.lock(ctx)
 	defer s.mu.Unlock()
 	s.touch()
 	if err := s.syncTabs(ctx); err != nil {
@@ -1679,7 +1709,7 @@ func (a *mcpApp) tabNew(ctx context.Context, req *mcp.CallToolRequest, in tabNew
 	if err != nil {
 		return nil, nil, err
 	}
-	s.mu.Lock()
+	s.lock(ctx)
 	defer s.mu.Unlock()
 	s.touch()
 	if err := s.syncTabs(ctx); err != nil {
@@ -1746,7 +1776,7 @@ func (a *mcpApp) devtoolsFor(ctx context.Context, sessionID string) (*devtoolsCl
 	if err != nil {
 		return nil, "", err
 	}
-	s.mu.Lock()
+	s.lock(ctx)
 	defer s.mu.Unlock()
 	s.touch()
 	if s.devtools == nil {
@@ -1754,6 +1784,7 @@ func (a *mcpApp) devtoolsFor(ctx context.Context, sessionID string) (*devtoolsCl
 	}
 	s.syncTabs(ctx)
 	u, _ := s.pageInfo()
+	callWhere(ctx, "", u)
 	return s.devtools, u, nil
 }
 

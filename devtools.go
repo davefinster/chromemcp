@@ -78,6 +78,12 @@ func (dc *devtoolsClient) enter(ctx context.Context) error {
 	select {
 	case dc.gate <- struct{}{}:
 		return nil
+	default:
+		stage(ctx, "waiting for chrome-devtools-mcp to end an earlier call on the session")
+	}
+	select {
+	case dc.gate <- struct{}{}:
+		return nil
 	case <-ctx.Done():
 		if dc.isClosed() {
 			return errDevToolsClosed
@@ -110,6 +116,7 @@ func (dc *devtoolsClient) connect(ctx context.Context) (*mcp.ClientSession, []*m
 	if len(parts) == 0 {
 		return nil, nil, fmt.Errorf("no chrome-devtools-mcp command configured")
 	}
+	stage(ctx, "starting chrome-devtools-mcp")
 	args := append(parts[1:],
 		"--browserUrl", fmt.Sprintf("http://127.0.0.1:%d", dc.port),
 		"--no-usage-statistics",
@@ -179,11 +186,18 @@ func (dc *devtoolsClient) call(parent context.Context, name string, args map[str
 		if err != nil {
 			return nil, err
 		}
+		// asked is the tool the subprocess owes an answer to, for whoever
+		// reads why it was stopped: not always the one that was called.
+		asked := name
 		if _, given := args["pageId"]; !given && currentURL != "" && wantsPageID(tools, name) {
+			stage(ctx, "waiting for chrome-devtools-mcp to answer list_pages, asked to find the tab's page for %s", name)
 			if id, ok := pageIDFor(ctx, sess, currentURL); ok {
 				args["pageId"] = id
+			} else if ctx.Err() != nil {
+				asked = "list_pages (asked to find the tab's page for " + name + ")"
 			}
 		}
+		stage(ctx, "waiting for chrome-devtools-mcp to answer %s", asked)
 		res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
 		if err == nil {
 			return res, nil
@@ -196,10 +210,10 @@ func (dc *devtoolsClient) call(parent context.Context, name string, args map[str
 		}
 		if ctx.Err() != nil {
 			dc.drop(sess)
-			logf("session %s: chrome-devtools-mcp did not answer %s within %s; stopped it", dc.label, name, dc.timeout)
+			logf("session %s: chrome-devtools-mcp did not answer %s within %s; stopped it", dc.label, asked, dc.timeout)
 			return nil, fmt.Errorf("chrome-devtools-mcp did not answer %s within %s, so its process was stopped. "+
 				"The next devtools call starts a new one, without what the old one had collected (network requests, console messages). "+
-				"The session and the browser_* tools are unaffected; if this call stalls again, do without it on this session", name, dc.timeout)
+				"The session and the browser_* tools are unaffected; if this call stalls again, do without it on this session", asked, dc.timeout)
 		}
 		// Connection-level failure: drop the subprocess and try a fresh one.
 		if strings.Contains(err.Error(), "closed") || strings.Contains(err.Error(), "EOF") || strings.Contains(err.Error(), "broken pipe") {
