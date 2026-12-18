@@ -35,6 +35,20 @@ func TestProfileExtensions(t *testing.T) {
 	if !profileHasExtensions(dir2) {
 		t.Error("a profile with an installed extension has one")
 	}
+	// The owner's identities are used from "Profile 1" (Chrome itself is
+	// signed in), with an empty "Default" beside it. On 2026-12-18 a
+	// session from one, 1Password installed, was started as if it had no
+	// extension, so with the switch that stops Chrome updating it.
+	dir3 := t.TempDir()
+	os.MkdirAll(filepath.Join(dir3, "Default"), 0o700)
+	os.MkdirAll(filepath.Join(dir3, "Profile 1", "Extensions", "Temp"), 0o700)
+	if profileHasExtensions(dir3) {
+		t.Error("Profile 1/Extensions/Temp is not an extension")
+	}
+	os.MkdirAll(filepath.Join(dir3, "Profile 1", "Extensions", knownExtensions["1password"], "8.12.50_0"), 0o700)
+	if !profileHasExtensions(dir3) {
+		t.Error("an extension installed in Profile 1 is one")
+	}
 	if err := writeExternalExtensions(dir, []string{"nope"}); err == nil {
 		t.Error("an unknown extension: want error")
 	}

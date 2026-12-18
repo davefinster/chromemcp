@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/webauthn"
 	"github.com/chromedp/chromedp"
 	"github.com/coder/websocket"
@@ -109,13 +110,16 @@ const keysAskJS = `(async (kind, opts) => {
     : {challenge: b(16), rpId: 'localhost', timeout: opts.timeout, userVerification: 'preferred',
        allowCredentials: opts.allow ? [{type: 'public-key', id: Uint8Array.from(opts.allow)}] : [{type: 'public-key', id: b(8).buffer}],
        extensions: {prf: {eval: {first: new DataView(b(32).buffer, 30)}}}};
-  const o = {publicKey: pk};
+  // Whoever takes the request reads publicKey off the options: the relay
+  // once, to decide, and Chrome itself when the call becomes its own.
+  let reads = 0;
+  const o = {get publicKey() { reads++; return pk; }};
   if (opts.mediation) o.mediation = opts.mediation;
   if (opts.abortAfter) { const ac = new AbortController(); o.signal = ac.signal; setTimeout(() => ac.abort(), opts.abortAfter); }
   try {
     const c = await navigator.credentials[kind](o);
     const r = c.response, x = c.getClientExtensionResults();
-    return {ok: true, own: Object.getOwnPropertyNames(c).includes('rawId'), id: c.id, raw: hex(c.rawId), type: c.type,
+    return {ok: true, reads, own: Object.getOwnPropertyNames(c).includes('rawId'), id: c.id, raw: hex(c.rawId), type: c.type,
       rawBytes: Array.from(new Uint8Array(c.rawId)),
       isCred: c instanceof PublicKeyCredential,
       isResp: r instanceof (kind === 'create' ? AuthenticatorAttestationResponse : AuthenticatorAssertionResponse),
@@ -124,11 +128,12 @@ const keysAskJS = `(async (kind, opts) => {
       alg: r.getPublicKeyAlgorithm ? r.getPublicKeyAlgorithm() : 0,
       prf: x.prf && x.prf.results && x.prf.results.first instanceof ArrayBuffer ? hex(x.prf.results.first) : '',
       json: JSON.stringify(c.toJSON())};
-  } catch (e) { return {ok: false, name: e.name, message: e.message}; }
+  } catch (e) { return {ok: false, reads, name: e.name, message: e.message}; }
 })`
 
 type keysAnswer struct {
 	OK         bool   `json:"ok"`
+	Reads      int    `json:"reads"` // of the request's publicKey: 1 is the relay alone, more is Chrome too
 	Own        bool   `json:"own"`
 	ID         string `json:"id"`
 	Raw        string `json:"raw"`
@@ -298,6 +303,33 @@ func TestKeysRelay(t *testing.T) {
 	plain.Close(websocket.StatusNormalClosure, "")
 	joined(0)
 
+	// A view that said it can, whose browser then refuses to act for
+	// another site from this origin: the policy without the switch, at a
+	// page from before the view checked for that. The refusal is about the
+	// view, not about the page's request, so Chrome answers the request
+	// and the view is asked no more.
+	half := dial(true)
+	joined(1)
+	got = ask("get", map[string]any{"allow": made.RawBytes})
+	refusedAt := read(half, "request")
+	say(half, map[string]any{"t": "error", "rid": refusedAt.RID, "name": "NotAllowedError",
+		"message": "This origin is not permitted to use the 'remoteDesktopClientOverride' extension."})
+	if a := wait(got); !a.OK || a.Own {
+		t.Errorf("a view refused by its own browser should leave the request to Chrome: %+v", a)
+	}
+	if able, _ := s.keyRelay.audience(); len(able) != 0 || s.keyRelay.halfSet() != 1 {
+		t.Errorf("that view should no longer count as able: %d able, %d half set", len(able), s.keyRelay.halfSet())
+	}
+	got = ask("get", map[string]any{"allow": made.RawBytes})
+	if m := read(half, "notice"); !strings.Contains(m.Msg, "not set up") {
+		t.Errorf("the notice to a view found unable: %q", m.Msg)
+	}
+	if a := wait(got); !a.OK || a.Own {
+		t.Errorf("the next request should be Chrome's own: %+v", a)
+	}
+	half.Close(websocket.StatusNormalClosure, "")
+	joined(0)
+
 	// A view that can: it gets the request, in the JSON form its browser
 	// parses, for the page's real origin; its answer is the page's.
 	view := dial(true)
@@ -458,6 +490,165 @@ func TestKeysViewerNoVNC(t *testing.T) {
 	defer cancel()
 	s, viewURL := keysTestSession(t, ctx, mgr, modeHeadful, novnc)
 	keysViewer(t, ctx, mgr, s, viewURL, "/vnc.html?autoconnect=1&resize=scale&path=ws")
+}
+
+// Half of README.md's setup: the policy, without the switch Chrome needs
+// before 160 (or, from 160, without this origin in the list). The browser
+// then reads a request to act for another site and refuses it. On
+// 2026-12-18 the view offered "Use this computer" all the same, and the
+// refusal went to Google's sign-in page as the answer to its passkey request.
+//
+// The view has to find this out by itself before any request: say what is
+// missing, and take none. And where it cannot find out (no conditional
+// requests to probe with), the refusal of a real request must become "leave
+// it to the remote browser", never the page's failure.
+func TestKeysViewerHalfSet(t *testing.T) {
+	mgr := testChrome(t)
+	mgr.cfg.KeysEverywhere = true
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	s, viewURL := keysTestSession(t, ctx, mgr)
+	origin := viewURL[:strings.Index(viewURL, "/view/")]
+
+	// The session's Chrome has no key here, so a request that becomes its
+	// own waits until the page gives up on it. (A virtual key would answer,
+	// but the screencast is a second DevTools client on the tab, and
+	// Chrome drops a tab's virtual keys when one of those detaches.) That
+	// Chrome took the request shows in who read it: handed is true when
+	// Chrome did, after the relay.
+	handed := func(a keysAnswer) bool { return !a.OK && !a.Own && a.Name == "AbortError" && a.Reads >= 2 }
+	ask := func() <-chan keysAnswer {
+		out := make(chan keysAnswer, 1)
+		go func() {
+			var a keysAnswer
+			err := mgr.withTab(ctx, s.meta.ID, "", func(ctx context.Context, _ *session, tb *tab) error {
+				return evalJSON(ctx, tb, keysAskJS+`("get", {abortAfter: 1500})`, &a)
+			})
+			if err != nil {
+				a.Name, a.Message = "test", err.Error()
+			}
+			out <- a
+		}()
+		return out
+	}
+	wait := func(c <-chan keysAnswer) keysAnswer {
+		t.Helper()
+		select {
+		case a := <-c:
+			return a
+		case <-time.After(20 * time.Second):
+			t.Fatal("the page's request never settled")
+			return keysAnswer{}
+		}
+	}
+	// open starts a viewer Chrome (no switch) at the view, after running
+	// before in each of its documents, and returns once the view has said
+	// what it can do.
+	open := func(before string) *session {
+		t.Helper()
+		viewer, err := mgr.start(ctx, startOptions{Device: nativeDevice})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = mgr.withTab(ctx, viewer.meta.ID, "", func(ctx context.Context, _ *session, tb *tab) error {
+			if before != "" {
+				err := chromedp.Run(tb.ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+					_, err := page.AddScriptToEvaluateOnNewDocument(before).Do(ctx)
+					return err
+				}))
+				if err != nil {
+					return err
+				}
+			}
+			return navigate(ctx, tb, viewURL+"/cast", 20*time.Second)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 250; i++ {
+			if able, unable := s.keyRelay.audience(); len(able)+len(unable) > 0 {
+				return viewer
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("the view never connected for security keys")
+		return nil
+	}
+	notice := func(viewer *session) string {
+		t.Helper()
+		var text string
+		for i := 0; i < 100 && text == ""; i++ {
+			mgr.withTab(ctx, viewer.meta.ID, "", func(ctx context.Context, _ *session, tb *tab) error {
+				return evalJSON(ctx, tb, `(document.getElementById('chromemcp-keys-setup') || {textContent: ''}).textContent`, &text)
+			})
+			if text == "" {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		return text
+	}
+	prompted := func(viewer *session) bool {
+		var there bool
+		mgr.withTab(ctx, viewer.meta.ID, "", func(ctx context.Context, _ *session, tb *tab) error {
+			return evalJSON(ctx, tb, `!!document.getElementById('chromemcp-keys')`, &there)
+		})
+		return there
+	}
+
+	// The view finds out by itself.
+	viewer := open("")
+	if able, _ := s.keyRelay.audience(); len(able) != 0 {
+		t.Fatal("a browser that was never given this origin says it can pass keys")
+	}
+	if s.keyRelay.halfSet() == 0 {
+		t.Skip("this machine's Chrome has no policy for passing keys at all (WebAuthenticationRemoteProxiedRequestsAllowed); see README.md")
+	}
+	if text := notice(viewer); !strings.Contains(text, "will not pass") || !strings.Contains(text, origin) {
+		t.Errorf("the view should say what is missing, with its origin %s: %q", origin, text)
+	}
+	got := ask()
+	if a := wait(got); !handed(a) {
+		t.Errorf("with the setup half done, the request should be the remote browser's own: %+v", a)
+	}
+	if prompted(viewer) {
+		t.Error("the view offered to use this computer")
+	}
+	if err := mgr.remove(viewer.meta.ID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 250; i++ {
+		if able, unable := s.keyRelay.audience(); len(able)+len(unable) == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// A view that cannot find out beforehand: it offers, is refused by its
+	// own browser when asked, and hands the request back.
+	viewer = open(`PublicKeyCredential.isConditionalMediationAvailable = undefined;`)
+	if able, _ := s.keyRelay.audience(); len(able) != 1 {
+		t.Fatalf("without its second check the view should take requests: %d able", len(able))
+	}
+	got = ask()
+	err := mgr.withTab(ctx, viewer.meta.ID, "", func(ctx context.Context, _ *session, tb *tab) error {
+		cctx, cancel := context.WithTimeout(tb.ctx, 15*time.Second)
+		defer cancel()
+		return chromedp.Run(cctx,
+			chromedp.WaitVisible(`#chromemcp-keys`, chromedp.ByQuery),
+			chromedp.Click(`//*[@id="chromemcp-keys"]//button[contains(., "Use this computer")]`, chromedp.BySearch))
+	})
+	if err != nil {
+		t.Fatalf("the view's prompt: %v", err)
+	}
+	if a := wait(got); !handed(a) {
+		t.Errorf("refused by the viewer's browser, the request should be the remote browser's own: %+v", a)
+	}
+	if text := notice(viewer); !strings.Contains(text, "will not pass") {
+		t.Errorf("after the refusal the view should say what is missing: %q", text)
+	}
+	if able, _ := s.keyRelay.audience(); len(able) != 0 || s.keyRelay.halfSet() != 1 {
+		t.Errorf("after the refusal the view should take no more: %d able, %d half set", len(able), s.keyRelay.halfSet())
+	}
 }
 
 func keysViewer(t *testing.T, ctx context.Context, mgr *manager, s *session, viewURL, page string) {

@@ -113,9 +113,12 @@ func profileHasExtensions(profileDir string) bool {
 			}
 		}
 	}
-	ents, _ := os.ReadDir(filepath.Join(profileDir, "Default", "Extensions"))
-	for _, e := range ents {
-		if e.IsDir() && extensionIDRe.MatchString(e.Name()) {
+	// In any of its profiles: "Default" is only the first. An identity
+	// whose owner signed Chrome itself in to an account is used from
+	// "Profile 1", and that is where its extensions are.
+	dirs, _ := filepath.Glob(filepath.Join(profileDir, "*", "Extensions", "*"))
+	for _, d := range dirs {
+		if fi, err := os.Stat(d); err == nil && fi.IsDir() && extensionIDRe.MatchString(filepath.Base(d)) {
 			return true
 		}
 	}

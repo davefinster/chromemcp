@@ -248,6 +248,9 @@ type keyViewer struct {
 	ws      *websocket.Conn
 	ctx     context.Context
 	capable bool // its browser will answer on another site's behalf
+	// halfSet: its browser has the policy for that, but not for this
+	// server's origin. It answers nothing, and has told its person why.
+	halfSet bool
 }
 
 func (v *keyViewer) send(m map[string]any) {
@@ -275,12 +278,12 @@ type keyRelay struct {
 	next    int
 }
 
-func (k *keyRelay) join(v *keyViewer, capable bool) {
+func (k *keyRelay) join(v *keyViewer, capable, halfSet bool) {
 	k.mu.Lock()
 	if k.viewers == nil {
 		k.viewers = map[*keyViewer]struct{}{}
 	}
-	v.capable = capable
+	v.capable, v.halfSet = capable, halfSet && !capable
 	k.viewers[v] = struct{}{}
 	k.mu.Unlock()
 }
@@ -320,6 +323,20 @@ func (k *keyRelay) audience() (able, unable []*keyViewer) {
 		}
 	}
 	return able, unable
+}
+
+// halfSet counts the views whose browsers have the policy but not for this
+// origin.
+func (k *keyRelay) halfSet() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	n := 0
+	for v := range k.viewers {
+		if v.halfSet {
+			n++
+		}
+	}
+	return n
 }
 
 func (k *keyRelay) add(page string) *keyPending {
@@ -457,7 +474,16 @@ func (s *session) keyCall(c *bindingCall) {
 	case answer["fallback"] != nil:
 		logf("session %s: security key: the request from %s left to the session's Chrome", s.meta.ID, env.Origin)
 	default:
-		logf("session %s: security key: the request from %s failed at the live view", s.meta.ID, env.Origin)
+		// The error's name and message are the browser's own words about
+		// its refusal; neither carries anything of the request.
+		name, msg := "", ""
+		if e, ok := answer["error"].(map[string]string); ok {
+			name, msg = e["name"], e["message"]
+		} else if e, ok := answer["error"].(map[string]any); ok {
+			name, _ = e["name"].(string)
+			msg, _ = e["message"].(string)
+		}
+		logf("session %s: security key: the request from %s failed at the live view: %s: %s", s.meta.ID, env.Origin, name, truncate(msg, 200))
 	}
 	reply(answer)
 }
@@ -510,6 +536,7 @@ func (h *viewHandler) keys(w http.ResponseWriter, r *http.Request, sid string) {
 		var m struct {
 			T          string          `json:"t"`
 			Capable    bool            `json:"capable"`
+			Why        string          `json:"why"`
 			RID        string          `json:"rid"`
 			Credential json.RawMessage `json:"credential"`
 			Name       string          `json:"name"`
@@ -522,9 +549,13 @@ func (h *viewHandler) keys(w http.ResponseWriter, r *http.Request, sid string) {
 		case "hello":
 			// Before it joins, so a request never reaches a view that has
 			// not said what it can do.
-			s.keyRelay.join(v, m.Capable)
-			if m.Capable {
+			// A view says it again when it finds out it was wrong.
+			s.keyRelay.join(v, m.Capable, m.Why == "origin")
+			switch {
+			case m.Capable:
 				logf("session %s: a live view able to pass security keys connected from %s", sid, r.RemoteAddr)
+			case m.Why == "origin":
+				logf("session %s: a live view from %s cannot pass security keys: its browser has the policy, but not for this origin (README: Security keys at the live view)", sid, r.RemoteAddr)
 			}
 		case "result":
 			if len(m.Credential) > 0 && strings.HasPrefix(strings.TrimSpace(string(m.Credential)), "{") {
@@ -533,6 +564,18 @@ func (h *viewHandler) keys(w http.ResponseWriter, r *http.Request, sid string) {
 		case "error":
 			if m.Name == "" {
 				m.Name = "NotAllowedError"
+			}
+			if m.Name == "NotAllowedError" && strings.Contains(m.Message, "remoteDesktopClientOverride") {
+				// Its browser will not act for another site from this
+				// origin at all. That is about the view and not about the
+				// page's request, which a sign-in must not fail on: Chrome
+				// answers it, and this view is asked no more. keysViewJS
+				// says the same by itself; a page loaded before it did, or
+				// one that is not ours, would not.
+				s.keyRelay.join(v, false, true)
+				logf("session %s: the live view from %s cannot pass security keys after all: its browser has the policy, but not for this origin", sid, r.RemoteAddr)
+				s.keyRelay.settle(m.RID, v, map[string]any{"fallback": true})
+				break
 			}
 			s.keyRelay.settle(m.RID, v, map[string]any{"error": map[string]string{"name": m.Name, "message": m.Message}})
 		case "fallback":
@@ -552,25 +595,60 @@ func (h *viewHandler) keys(w http.ResponseWriter, r *http.Request, sid string) {
 const keysViewJS = `function chromemcpKeys(say) {
   if (!window.PublicKeyCredential || !navigator.credentials || !window.isSecureContext) return;
   const url = new URL('keys.ws', location.href); url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  // Chrome reads the remote-desktop member of a request only when its
-  // policy lets a page act for another site. The request is aborted before
-  // it starts, so the probe shows nothing.
+  // Whether this browser will pass a key, found without showing anything.
+  // Chrome reads the remote-desktop member of a request only when a policy
+  // lets some page act for another site: a request aborted before it starts
+  // shows whether it was read. Whether this page is such a page, the
+  // browser decides as a request starts, and a conditional request has no
+  // dialog: refused, it is refused at once and in so many words; allowed,
+  // it waits for a passkey nobody will pick, and is aborted. So the answer
+  // is 'no' (no policy), 'origin' (a policy, but not for this page) or
+  // 'yes'.
+  const refused = e => !!e && e.name === 'NotAllowedError' && /remoteDesktopClientOverride/.test(e.message || '');
   const probe = async () => {
     let read = false;
     const ext = {};
     Object.defineProperty(ext, 'remoteDesktopClientOverride', {enumerable: true, get() { read = true; return {origin: location.origin, sameOriginWithAncestors: true}; }});
     const ac = new AbortController(); ac.abort();
     try { await navigator.credentials.get({publicKey: {challenge: new Uint8Array(32), rpId: location.hostname, extensions: ext}, signal: ac.signal}); } catch (_) {}
-    return read;
+    if (!read) return 'no';
+    try {
+      if (!PublicKeyCredential.isConditionalMediationAvailable || !(await PublicKeyCredential.isConditionalMediationAvailable())) return 'yes';
+      const wait = new AbortController(); setTimeout(() => wait.abort(), 500);
+      await navigator.credentials.get({mediation: 'conditional', signal: wait.signal, publicKey: {challenge: new Uint8Array(32), rpId: location.hostname,
+        extensions: {remoteDesktopClientOverride: {origin: location.origin, sameOriginWithAncestors: true}}}});
+    } catch (e) { if (refused(e)) return 'origin'; }
+    return 'yes';
   };
-  let ws = null, capable = false, fails = 0, cur = null;
+  let ws = null, state = 'no', fails = 0, cur = null, told = false;
   const send = m => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+  const hello = () => send({t: 'hello', capable: state === 'yes', why: state === 'origin' ? 'origin' : ''});
   const drop = rid => {
     if (!cur || (rid && cur.rid !== rid)) return;
     if (cur.ac) cur.ac.abort();
     cur.el.remove(); cur = null;
   };
   const el = (tag, css, text) => { const e = document.createElement(tag); e.style.cssText = css; if (text) e.textContent = text; return e; };
+  // A setup that is half done is worth a word before a sign-in depends on
+  // it: the policy is there, so someone meant keys to pass, and they will
+  // not. Said once, with what is missing, in text that can be copied.
+  const explain = () => {
+    if (told) return; told = true;
+    const v = +((navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1] || 0);
+    const bar = el('div', 'position:fixed;left:0;right:0;bottom:16px;margin:0 auto;z-index:2147483646;box-sizing:border-box;width:fit-content;max-width:min(580px, calc(100vw - 32px));padding:14px 16px;border-radius:10px;background:#1e1e22;color:#e9e9e4;border:1px solid #33333a;box-shadow:0 12px 40px rgba(0,0,0,.5);font:13px/1.45 system-ui,sans-serif;user-select:text;-webkit-user-select:text');
+    bar.id = 'chromemcp-keys-setup'; bar.setAttribute('role', 'note');
+    bar.append(el('div', 'font-weight:600;margin-bottom:6px', 'Security keys will not pass through this browser yet'));
+    if (v >= 160) {
+      bar.append(el('div', 'margin-bottom:10px', 'Its policy lets a page pass them, but not this one. The policy WebAuthenticationRemoteDesktopAllowedOrigins must list ' + location.origin + '; chrome://policy shows what Chrome took.'));
+    } else {
+      bar.append(el('div', 'margin-bottom:8px', 'Its policy lets a page pass them, but not this one. Before Chrome 160 it must also be started with this switch, after being quit completely (chrome://version shows the command line it has):'));
+      bar.append(el('code', 'display:block;margin-bottom:10px;padding:6px 8px;border-radius:6px;background:#101014;word-break:break-all;user-select:all;-webkit-user-select:all', '--webauthn-remote-proxied-requests-allowed-additional-origin=' + location.origin));
+    }
+    bar.append(el('div', 'color:#9a9a94;margin-bottom:10px', 'Until then a page that asks for a key gets the remote browser\'s own prompt.'));
+    const ok = el('button', 'font:inherit;padding:5px 12px;border-radius:6px;cursor:pointer;background:none;color:#e9e9e4;border:1px solid #33333a', 'Dismiss');
+    ok.type = 'button'; ok.onclick = () => bar.remove();
+    bar.append(ok); document.body.append(bar);
+  };
   const ask = m => {
     drop();
     let host, rp;
@@ -597,7 +675,13 @@ const keysViewJS = `function chromemcpKeys(say) {
         send({t: 'result', rid: m.rid, credential: cred.toJSON()});
       } catch (e) {
         if (ac.signal.aborted) return;
-        if (e && e.name === 'SecurityError') {
+        if (refused(e)) {
+          // The probe thought otherwise (it could not ask, or the browser
+          // changed its mind): say what is missing, hand this request to
+          // the session's Chrome, and take no more.
+          state = 'origin'; hello(); explain();
+          send({t: 'fallback', rid: m.rid});
+        } else if (e && e.name === 'SecurityError') {
           // Not allowed to answer for that site: the setup is incomplete,
           // or the page asked for a name that is not its own.
           say('This browser would not answer for ' + host + ' (' + e.message + '). Left to the remote browser.');
@@ -616,12 +700,12 @@ const keysViewJS = `function chromemcpKeys(say) {
   };
   const connect = () => {
     ws = new WebSocket(url);
-    ws.onopen = () => { fails = 0; send({t: 'hello', capable}); };
+    ws.onopen = () => { fails = 0; hello(); };
     ws.onmessage = e => {
       let m; try { m = JSON.parse(e.data); } catch (_) { return; }
       if (m.t === 'request') ask(m); else if (m.t === 'cancel') drop(m.rid); else if (m.t === 'notice') say(m.msg);
     };
     ws.onclose = () => { drop(); if (++fails <= 8) setTimeout(connect, Math.min(30000, 1000 * fails * fails)); };
   };
-  probe().then(c => { capable = c; connect(); });
+  probe().then(st => { state = st; if (st === 'origin') explain(); connect(); });
 }`

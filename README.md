@@ -598,6 +598,22 @@ Then, until Chrome 160, quit Chrome and start it with the switch:
 open -a "Google Chrome" --args --webauthn-remote-proxied-requests-allowed-additional-origin=https://chromemcp.example.com
 ```
 
+`open` gives `--args` only to a Chrome it starts. If Chrome is still running
+it is brought to the front and the switch is dropped, so quit it first
+(Cmd+Q, not the window's close button). `chrome://version` shows the switch
+under "Command Line" once it has taken.
+
+**When the setup is half done** (the policy, but no switch, or a list
+without this origin) Chrome reads a passed request and refuses it on the
+spot: `NotAllowedError: This origin is not permitted to use the
+'remoteDesktopClientOverride' extension`. The view asks its browser about
+this when it opens, with a request that shows nothing. If it would be
+refused, the view says what is missing, with the switch for its own origin
+to copy, and offers no "Use this computer": requests go to the remote
+browser, as with no setup at all. A refusal that only shows at a real
+request ends the same way, and never as the page's failed sign-in. The
+server's log says which kind of view connected.
+
 **What the setup grants.** It lets the live view's origin ask your browser
 for a signature in any site's name. Your browser still shows its own prompt,
 naming the site, and a key still wants its touch, so nothing is signed
