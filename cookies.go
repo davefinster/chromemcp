@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/storage"
 	"github.com/chromedp/chromedp"
@@ -30,7 +29,7 @@ const cookiesFile = "cookies.json"
 // exportCookies writes the session's cookie jar to dir/cookies.json.
 // Caller holds s.mu; the session is running.
 func (s *session) exportCookies() error {
-	t, err := s.resolveTab("")
+	t, err := s.anyTab()
 	if err != nil {
 		return err
 	}
@@ -78,30 +77,11 @@ func (s *session) importCookies(ctx context.Context) error {
 	params := make([]*network.CookieParam, 0, len(cookies))
 	now := time.Now()
 	for _, c := range cookies {
-		p := &network.CookieParam{
-			Name:         c.Name,
-			Value:        c.Value,
-			Domain:       c.Domain,
-			Path:         c.Path,
-			Secure:       c.Secure,
-			HTTPOnly:     c.HTTPOnly,
-			SameSite:     c.SameSite,
-			Priority:     c.Priority,
-			SourceScheme: c.SourceScheme,
-			SourcePort:   c.SourcePort,
-			PartitionKey: c.PartitionKey,
+		if p := cookieParam(c, now); p != nil {
+			params = append(params, p)
 		}
-		if c.Expires > 0 {
-			exp := time.Unix(0, int64(c.Expires*1e9))
-			if exp.Before(now) {
-				continue
-			}
-			t := cdp.TimeSinceEpoch(exp)
-			p.Expires = &t
-		}
-		params = append(params, p)
 	}
-	t, err := s.resolveTab("")
+	t, err := s.anyTab()
 	if err != nil {
 		return err
 	}
@@ -121,4 +101,17 @@ func (s *session) importCookies(ctx context.Context) error {
 	}
 	os.Remove(path)
 	return nil
+}
+
+// anyTab is a tab to reach the browser through, for what is the browser's
+// and not a page's (its cookie jar): the current one, or any other, a tab
+// on an extension's page included. Caller holds s.mu.
+func (s *session) anyTab() (*tab, error) {
+	if t, ok := s.tabs[s.current]; ok {
+		return t, nil
+	}
+	for _, t := range s.sortedTabs() {
+		return t, nil
+	}
+	return nil, errors.New("the session has no tabs")
 }

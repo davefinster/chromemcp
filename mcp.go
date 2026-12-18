@@ -16,11 +16,14 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/chromedp/cdproto/input"
+	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/kb"
 	"github.com/google/jsonschema-go/jsonschema"
@@ -40,6 +43,15 @@ logged into (Google, etc.). session_start with identity="<name>" begins already
 signed in. To create or refresh one: start a HEADFUL session, ask for session_view
 and give the owner the link so they can sign in themselves (passkeys, 2FA), then
 identity_save. Never try to enter someone's credentials yourself.
+
+The owner's ways of signing in come with them to the live view. A security key or
+passkey a site asks for is offered to the owner there and answered by their own browser
+and key, when their browser is set up for it. A password manager's extension
+(session_start extensions=["1password"]) is part of an identity once the owner has
+signed in to it at the live view: it fills logins and answers passkeys in the session,
+and its own pages and prompts are the owner's — the browser tools neither open nor
+read them. Identities that share a sign-in (identity_share) keep one site's login alive
+across all their sessions, on every device.
 
 Working a page: browser_navigate, then browser_snapshot for the interactive elements
 with refs (e12) — click and type by ref, or by text/selector, or by coordinates from a
@@ -79,6 +91,9 @@ type mcpApp struct {
 	// guidance is what whoever runs this server wants agents to know about
 	// it -- the setups to prefer, the identities to use for what (-guidance).
 	guidance string
+	// app is the live view as an MCP App (appview.go); nil when no tool
+	// opens one.
+	app *appView
 }
 
 // instructions are the server's instructions with the deployment's guidance
@@ -116,6 +131,8 @@ func runMCP(ctx context.Context, app *mcpApp, httpAddr string, oauthCfg *oauthCo
 	// short-lived tokens (view.go, upload.go): a browser following a link,
 	// or a curl sending a file, cannot present the bearer token.
 	mux.Handle("/view/", views)
+	// noVNC's modules, for the live view as an app (appview.go).
+	mux.HandleFunc(appAssets, views.serveAppAssets)
 	mux.Handle("/upload/", &uploadHandler{mgr: app.mgr})
 	mux.Handle("/", handler)
 	if oauthCfg != nil {
@@ -189,6 +206,7 @@ func newMCPServer(app *mcpApp, logger *slog.Logger) *mcp.Server {
 	}
 	server.AddReceivingMiddleware(app.calls.middleware)
 	app.register(server)
+	app.registerApp(server)
 	return server
 }
 
@@ -243,11 +261,20 @@ type sessionStartIn struct {
 	Locale   string `json:"locale,omitempty" jsonschema:"browser language as a tag, e.g. en-US, en-GB, de-DE: sets Accept-Language, navigator.language and the Intl defaults (default: the language of the machine Chrome runs on -- this server's, en-US in a stock container; for device=mac, the Mac account's)"`
 	URL      string `json:"url,omitempty" jsonschema:"open this URL right away"`
 	// DisablePasskeys is passkeys.go's switch.
-	DisablePasskeys bool `json:"disable_passkeys,omitempty" jsonschema:"hide passkeys and security keys (WebAuthn) from sites for this session, so a sign-in offers its other methods -- a phone prompt, a code -- and never opens the browser's own security-key dialog, which a live view cannot show or answer. Use it for a session the owner will sign in through (session_view)"`
+	DisablePasskeys bool `json:"disable_passkeys,omitempty" jsonschema:"hide passkeys and security keys (WebAuthn) from sites for this session, so a sign-in offers its other methods -- a phone prompt, a code -- and never asks for a key at all. Only when the owner asks for it: without it, a security-key request in a session they are watching is passed to their own browser and key, and a password manager extension in the session answers passkeys itself"`
+	// Extensions is extensions.go's.
+	Extensions []string `json:"extensions,omitempty" jsonschema:"browser extensions to put in the session, for the owner to sign in to at the live view and keep with identity_save: 1password. Only for a session that will become, or refresh, an identity; a session started from an identity that has the extension needs nothing here. On device=mac Chrome installs it by itself within a minute; elsewhere this needs mode=headful and opens the extension's Chrome Web Store page, where the owner clicks Add to Chrome"`
 }
 
 type sessionIn struct {
 	SessionID string `json:"session_id" jsonschema:"the session, from session_start or session_list"`
+}
+
+type identityShareIn struct {
+	Name       string   `json:"name,omitempty" jsonschema:"the shared sign-in's name (default: google)"`
+	Identities []string `json:"identities,omitempty" jsonschema:"the identities that share it, as the complete list. One is allowed: its sessions then keep each other's sign-in fresh. Leave out, with domains too, to see what is shared"`
+	Domains    []string `json:"domains,omitempty" jsonschema:"the sites whose sign-in is shared, as domains that cover their subdomains (default: google.com, youtube.com)"`
+	Remove     bool     `json:"remove,omitempty" jsonschema:"stop sharing: forget this shared sign-in and the cookies it holds. The identities keep their own snapshots"`
 }
 
 type identitySaveIn struct {
@@ -433,10 +460,44 @@ func sessionStartSchema(names []string) *jsonschema.Schema {
 	}
 	s.Properties["device"].Enum = devs
 	s.Properties["device"].Default = json.RawMessage(strconv.Quote(defaultDevice))
+	exts := []any{}
+	for _, n := range knownExtensionNames() {
+		exts = append(exts, n)
+	}
+	plainLists(s)
+	s.Properties["extensions"].Items.Enum = exts
 	return s
 }
 
+// plainLists makes a schema's list arguments plain arrays: the schema
+// inferred for a Go slice also admits null, as a two-type union that a
+// client reading "type" as one word cannot take.
+func plainLists(s *jsonschema.Schema) *jsonschema.Schema {
+	for _, p := range s.Properties {
+		if slices.Contains(p.Types, "array") {
+			p.Type, p.Types = "array", nil
+		}
+	}
+	return s
+}
+
+func identityShareSchema() *jsonschema.Schema {
+	s, err := jsonschema.For[identityShareIn](nil)
+	if err != nil {
+		panic(err)
+	}
+	return plainLists(s)
+}
+
 func (a *mcpApp) register(s *mcp.Server) {
+	// Where session_view opens the view as an app, an agent should know the
+	// person may already be looking at the browser -- and still pass on the
+	// link, since it cannot see whether its client drew anything.
+	viewInChat := ""
+	if a.app.toolMeta("session_view") != nil {
+		viewInChat = " A client that renders MCP Apps (claude.ai) also shows this browser live in the conversation, " +
+			"where the owner can take control and hand it back; give the link all the same, which opens the same view in a tab of its own."
+	}
 	// ---- sessions ----
 	// The deployment's guidance goes into session_start's description as well
 	// as the instructions: it is about how to start a session, and a tool's
@@ -455,6 +516,7 @@ func (a *mcpApp) register(s *mcp.Server) {
 			"or device=mac (where offered) runs it on a real Mac; " +
 			"timezone and locale set where and in what language it runs." + startGuidance,
 		Annotations: acts("Start a browser session"),
+		Meta:        a.app.toolMeta("session_start"),
 	}, a.sessionStart)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "session_list",
@@ -465,6 +527,7 @@ func (a *mcpApp) register(s *mcp.Server) {
 		Name:        "session_resume",
 		Description: "Start Chrome again for a parked session, with its cookies, logins and tabs. Any browser tool does this implicitly; this one just does it explicitly.",
 		Annotations: acts("Resume a session"),
+		Meta:        a.app.toolMeta("session_resume"),
 	}, a.sessionResume)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "session_stop",
@@ -481,10 +544,13 @@ func (a *mcpApp) register(s *mcp.Server) {
 		Description: "A live-view link: a web page showing that Chrome, with mouse and keyboard, for a person to open. " +
 			"Give it to the owner when they need to log in to an account (then identity_save), solve a captcha, or watch. " +
 			"Any session has one; a headful one is what to start for a login, since it looks like an ordinary browser to the site. " +
-			"A security-key or passkey prompt is the browser's own dialog, which no live view can show or answer, and it can hold the page's input " +
-			"while it waits: for a session the owner will sign in through, start it with disable_passkeys=true so the site offers its other methods. " +
-			"The link expires; ask again for a new one.",
+			"A security key or passkey that a page asks for is offered to the owner in the view and answered by their own browser and key, " +
+			"if that browser has been set up for it (the view says so when it has not); a password manager extension in the session answers " +
+			"passkeys itself, and its prompts and popup are tabs of the view. Without either, the request is the session Chrome's own dialog, " +
+			"which no view can show: if a sign-in stalls on one, start again with disable_passkeys=true so the site offers its other methods. " +
+			"The link expires; ask again for a new one." + viewInChat,
 		Annotations: acts("Live-view link"),
+		Meta:        a.app.toolMeta("session_view"),
 	}, a.sessionView)
 
 	// ---- identities ----
@@ -500,6 +566,17 @@ func (a *mcpApp) register(s *mcp.Server) {
 			"The session's Chrome restarts around the copy; its tabs come back.",
 		Annotations: acts("Save an identity"),
 	}, a.identitySave)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "identity_share",
+		InputSchema: identityShareSchema(),
+		Description: "Make identities share one living sign-in for a site (Google by default), when the owner asks for it. " +
+			"An identity is a snapshot, so a site that keeps rotating its sign-in cookies asks the owner to sign in again every so often, " +
+			"and a sign-in on one device's identity does nothing for another's. Identities that share a sign-in keep those sites' cookies " +
+			"in one jar on this server instead: every session started from any of them begins with the newest, and running ones trade " +
+			"changes twice a minute, so signing in (or re-authenticating) in one session carries to the rest, on whichever device or node. " +
+			"Only the named sites' cookies are shared; the rest of each profile stays its own. With no arguments, lists what is shared.",
+		Annotations: acts("Share a sign-in between identities"),
+	}, a.identityShare)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "identity_delete",
 		Description: "Delete a saved identity. Sessions already started from it are unaffected.",
@@ -673,7 +750,7 @@ func (a *mcpApp) register(s *mcp.Server) {
 
 func (a *mcpApp) sessionStart(ctx context.Context, req *mcp.CallToolRequest, in sessionStartIn) (*mcp.CallToolResult, any, error) {
 	o := startOptions{Mode: in.Mode, Identity: in.Identity, Label: in.Label, Device: in.Device, Timezone: in.Timezone, Locale: in.Locale,
-		NoPasskeys: in.DisablePasskeys}
+		NoPasskeys: in.DisablePasskeys, Extensions: in.Extensions}
 	if in.Viewport != "" {
 		w, h, err := parseViewport(in.Viewport)
 		if err != nil {
@@ -701,13 +778,34 @@ func (a *mcpApp) sessionStart(ctx context.Context, req *mcp.CallToolRequest, in 
 				"and a site may see this as a sign-in from a new device.", im.Name, im.Device)
 		}
 	}
+	if name, domains := a.mgr.shared.forIdentity(s.meta.Identity); name != "" {
+		r.addf("identity %s shares the sign-in %q: this session began with the newest cookies any session has had for %s, and keeps them in step while it runs.",
+			s.meta.Identity, name, strings.Join(domains, ", "))
+	}
 	if s.meta.Mode == modeHeadful {
 		r.addf("session_view gives a person a live view of this browser.")
+	}
+	if len(s.meta.Extensions) > 0 {
+		names := strings.Join(s.meta.Extensions, ", ")
+		if s.meta.Node != "" {
+			r.addf("extensions (%s): Chrome is installing them and they will be on within a minute, each opening its own welcome tab. "+
+				"Those tabs, and the buttons the live view has for each extension, are the owner's: give them session_view to sign in to the extension, then identity_save.", names)
+		} else {
+			if in.URL == "" {
+				in.URL = extensionStoreURL(s.meta.Extensions[0])
+			}
+			r.addf("extensions (%s): the owner installs them at the live view (session_view), with Add to Chrome on each extension's "+
+				"Chrome Web Store page and then Chrome's own \"Add extension\" prompt, signs in to the extension there, and identity_save keeps it. "+
+				"Do not click through the install yourself.", names)
+		}
 	}
 	if in.URL != "" {
 		u, err := normalizeURL(in.URL)
 		if err != nil {
 			return nil, nil, err
+		}
+		if extensionPage(u) {
+			return nil, nil, errExtensionPage
 		}
 		err = a.mgr.withTab(ctx, s.meta.ID, "", func(ctx context.Context, s *session, t *tab) error {
 			if err := navigate(ctx, t, u, 30*time.Second); err != nil {
@@ -719,7 +817,7 @@ func (a *mcpApp) sessionStart(ctx context.Context, req *mcp.CallToolRequest, in 
 			r.addf("opening %s: %v", u, err)
 		}
 	}
-	return r.toolResult(), nil, nil
+	return a.withView("session_start", r.toolResult(), s), nil, nil
 }
 
 func (a *mcpApp) sessionList(ctx context.Context, req *mcp.CallToolRequest, in struct{}) (*mcp.CallToolResult, any, error) {
@@ -777,14 +875,16 @@ func (a *mcpApp) sessionList(ctx context.Context, req *mcp.CallToolRequest, in s
 
 func (a *mcpApp) sessionResume(ctx context.Context, req *mcp.CallToolRequest, in sessionIn) (*mcp.CallToolResult, any, error) {
 	r := &result{}
+	var resumed *session
 	err := a.mgr.withTab(ctx, in.SessionID, "", func(ctx context.Context, s *session, t *tab) error {
+		resumed = s
 		r.addf("session %s is running (%d tabs)", s.meta.ID, len(s.tabs))
 		return a.finish(ctx, s, t, r, true, screenshotOpts{})
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	return r.toolResult(), nil, nil
+	return a.withView("session_resume", r.toolResult(), resumed), nil, nil
 }
 
 func (a *mcpApp) sessionStop(ctx context.Context, req *mcp.CallToolRequest, in sessionIn) (*mcp.CallToolResult, any, error) {
@@ -832,16 +932,19 @@ func (a *mcpApp) sessionView(ctx context.Context, req *mcp.CallToolRequest, in s
 		return nil, nil, fmt.Errorf("live views of headful sessions need noVNC on this server")
 	}
 	s.touch()
-	tok, exp := a.mgr.views.issue(s.meta.ID)
-	u := fmt.Sprintf("%s/view/%s/vnc.html?autoconnect=1&resize=scale&path=ws", a.mgr.cfg.ViewBase, tok)
-	if !onDisplay {
-		u = fmt.Sprintf("%s/view/%s/cast", a.mgr.cfg.ViewBase, tok)
-	}
-	return text(fmt.Sprintf("Live view of session %s (valid until %s, %s from now):\n%s\n\n"+
+	// One token for the link and for the view in the conversation.
+	t := a.ticket(s)
+	exp := time.UnixMilli(t.Expires)
+	res := text(fmt.Sprintf("Live view of session %s (valid until %s, %s from now):\n%s\n\n"+
 		"Anyone with the link can see and control this browser until then. Whatever they log in to stays in the session; "+
 		"identity_save keeps it for future sessions. Pasting over the view (Cmd+V on a Mac, Ctrl+V elsewhere) types the viewer's "+
-		"own clipboard -- a password from their password manager -- into the field they clicked.",
-		s.meta.ID, exp.Format(time.RFC3339), time.Until(exp).Round(time.Minute), u)), nil, nil
+		"own clipboard -- a password from their password manager -- into the field they clicked. A security key or passkey the "+
+		"page asks for is offered to the viewer, to answer with their own key (their Chrome needs the one-time setup in the README).",
+		s.meta.ID, exp.Format(time.RFC3339), time.Until(exp).Round(time.Minute), t.Link))
+	if a.app != nil && a.app.tools["session_view"] {
+		res.Meta = mcp.Meta{appMetaKey: t}
+	}
+	return res, nil, nil
 }
 
 // ---- identity tools ----
@@ -861,10 +964,99 @@ func (a *mcpApp) identityList(ctx context.Context, req *mcp.CallToolRequest, in 
 		if m.Device != "" {
 			fmt.Fprintf(&sb, " from a %s session", m.Device)
 		}
+		if name, _ := a.mgr.shared.forIdentity(m.Name); name != "" {
+			fmt.Fprintf(&sb, ", shares the sign-in %q", name)
+		}
 		if m.Note != "" {
 			fmt.Fprintf(&sb, "  %s", m.Note)
 		}
 		sb.WriteString("\n")
+	}
+	sb.WriteString(a.sharedList())
+	return text(sb.String()), nil, nil
+}
+
+// sharedList describes the shared sign-ins, or says nothing when there are none.
+func (a *mcpApp) sharedList() string {
+	var sb strings.Builder
+	for _, g := range a.mgr.shared.list() {
+		if len(g.Identities) == 0 {
+			fmt.Fprintf(&sb, "\nshared sign-in %q: no identity shares it now (%s)", g.Name, strings.Join(g.Domains, ", "))
+		} else {
+			fmt.Fprintf(&sb, "\nshared sign-in %q: %s share %s", g.Name, strings.Join(g.Identities, ", "), strings.Join(g.Domains, ", "))
+		}
+		if g.Cookies == 0 {
+			sb.WriteString("; empty until a session of one of them runs")
+		} else {
+			fmt.Fprintf(&sb, "; %d cookies, last changed %s ago", g.Cookies, time.Since(g.Updated).Round(time.Second))
+			if g.UpdatedBy != "" {
+				fmt.Fprintf(&sb, " by session %s", g.UpdatedBy)
+			}
+		}
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
+func (a *mcpApp) identityShare(ctx context.Context, req *mcp.CallToolRequest, in identityShareIn) (*mcp.CallToolResult, any, error) {
+	st := a.mgr.shared
+	name := in.Name
+	if name == "" {
+		name = sharedDefaultName
+	}
+	if in.Remove {
+		if err := st.remove(name); err != nil {
+			return nil, nil, err
+		}
+		return text(fmt.Sprintf("shared sign-in %q removed; its identities keep their own snapshots, and running sessions stop trading within %s", name, sharedInterval)), nil, nil
+	}
+	if len(in.Identities) == 0 && len(in.Domains) == 0 {
+		if out := a.sharedList(); out != "" {
+			return text(strings.TrimLeft(out, "\n")), nil, nil
+		}
+		return text("no sign-in is shared. identity_share identities=[...] makes those identities share their Google sign-in."), nil, nil
+	}
+	domains, err := normalizeDomains(in.Domains)
+	if err != nil {
+		return nil, nil, err
+	}
+	var ids []string
+	for _, id := range in.Identities {
+		id = strings.TrimSpace(id)
+		if _, err := a.mgr.identities.get(id); err != nil {
+			return nil, nil, err
+		}
+		if !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		// Only the sites are changing.
+		for _, g := range st.list() {
+			if g.Name == name {
+				ids = g.Identities
+			}
+		}
+		if len(ids) == 0 {
+			return nil, nil, fmt.Errorf("no shared sign-in %q yet: name the identities that share it", name)
+		}
+	}
+	g, err := st.set(name, ids, domains)
+	if err != nil {
+		return nil, nil, err
+	}
+	joined, busy := a.mgr.attachShare(ctx)
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "shared sign-in %q: %s now share their sign-in for %s.\n", g.Name, strings.Join(g.Identities, ", "), strings.Join(g.Domains, ", "))
+	sb.WriteString("Sessions started from them begin with the newest of those sites' cookies and trade changes while they run.")
+	if len(g.Cookies) == 0 && joined == 0 {
+		sb.WriteString(" The jar is empty: the next session of one of them fills it from its identity, so start with the identity whose sign-in is the freshest.")
+	}
+	if joined > 0 {
+		fmt.Fprintf(&sb, " %d running session(s) joined now.", joined)
+	}
+	if busy > 0 {
+		fmt.Fprintf(&sb, " %d running session(s) are busy and join when next resumed.", busy)
 	}
 	return text(sb.String()), nil, nil
 }
@@ -899,6 +1091,16 @@ func (a *mcpApp) identitySave(ctx context.Context, req *mcp.CallToolRequest, in 
 	} else {
 		m, err = a.mgr.identities.save(in.Name, in.Note, s.meta.ID, s.meta.deviceName(), s.dir, in.Overwrite)
 	}
+	if err == nil {
+		// A saved identity is the owner's "this is it": what it holds for
+		// the sites of a sign-in it shares is the newest there is.
+		if b, rerr := os.ReadFile(filepath.Join(a.mgr.cfg.IdentitiesDir, m.Name, cookiesFile)); rerr == nil {
+			var cookies []*network.Cookie
+			if json.Unmarshal(b, &cookies) == nil {
+				a.mgr.shared.absorb(m.Name, cookies, s.meta.ID)
+			}
+		}
+	}
 	var relaunch error
 	if wasRunning {
 		relaunch = s.launch(ctx)
@@ -917,6 +1119,7 @@ func (a *mcpApp) identityDelete(ctx context.Context, req *mcp.CallToolRequest, i
 	if err := a.mgr.identities.remove(in.Name); err != nil {
 		return nil, nil, err
 	}
+	a.mgr.shared.dropIdentity(in.Name)
 	return text(fmt.Sprintf("identity %q deleted", in.Name)), nil, nil
 }
 
@@ -1105,6 +1308,9 @@ func (a *mcpApp) navigate(ctx context.Context, req *mcp.CallToolRequest, in navi
 	u, err := normalizeURL(in.URL)
 	if err != nil {
 		return nil, nil, err
+	}
+	if extensionPage(u) {
+		return nil, nil, errExtensionPage
 	}
 	timeout := 30 * time.Second
 	if in.TimeoutMs > 0 {
@@ -1703,6 +1909,9 @@ func (a *mcpApp) tabNew(ctx context.Context, req *mcp.CallToolRequest, in tabNew
 		var err error
 		if u, err = normalizeURL(in.URL); err != nil {
 			return nil, nil, err
+		}
+		if extensionPage(u) {
+			return nil, nil, errExtensionPage
 		}
 	}
 	s, err := a.mgr.running(ctx, in.SessionID)

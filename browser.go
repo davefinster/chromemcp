@@ -796,7 +796,11 @@ func (s *session) tabList(ctx context.Context) (string, error) {
 			if t.id == s.current {
 				mark = "*"
 			}
-			fmt.Fprintf(&sb, "%s %s  %s — %q\n", mark, t.alias, info.URL, info.Title)
+			if t.extension {
+				fmt.Fprintf(&sb, "  %s  (a browser extension's page: the owner's, at the live view)\n", t.alias)
+			} else {
+				fmt.Fprintf(&sb, "%s %s  %s — %q\n", mark, t.alias, info.URL, info.Title)
+			}
 			n++
 		}
 	}

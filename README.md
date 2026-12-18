@@ -13,10 +13,10 @@ One Go binary, five parts:
 
 | part | what |
 |---|---|
-| MCP server | Streamable HTTP (or stdio), OAuth-protected: AuthKit issuer, resource identifier, single-account email pin. 34 tools. |
+| MCP server | Streamable HTTP (or stdio), OAuth-protected: AuthKit issuer, resource identifier, single-account email pin. 36 tools, and one more for the view in the conversation. |
 | sessions | One Chrome per session on its own profile directory, like the first launch on a clean workstation, with whatever files the agent has put on it for a page's file picker. Ephemeral: parked when idle (Chrome closed, profile kept, resumable), deleted when old. |
 | identities | Named snapshots of a profile the owner has logged into — the persistent part. A session started *as* an identity begins already signed in. |
-| live view | Headful sessions render on an Xvnc display; a token link serves noVNC over the server's own websocket bridge, so a person can watch, take over, and sign in where no agent can (passkeys, 2FA). A session with no display — a node's, or a headless one — gets a screencast view instead: frames from DevTools, mouse and keys sent back. In either, the paste shortcut types the person's own clipboard (a password from their password manager) into the field that has focus in the session. |
+| live view | Headful sessions render on an Xvnc display; a token link serves noVNC over the server's own websocket bridge, so a person can watch, take over, and sign in where no agent can (passkeys, 2FA). A security-key or passkey request made in the session is passed to the browser the person is watching from, where the key is ([security keys](#security-keys-at-the-live-view)). A session with no display — a node's, or a headless one — gets a screencast view instead: frames from DevTools, mouse and keys sent back. In either, the paste shortcut types the person's own clipboard (a password from their password manager) into the field that has focus in the session. A client that renders MCP Apps (claude.ai) draws the same view inside the conversation, beside the call that opened it ([the live view in the conversation](#the-live-view-in-the-conversation)). |
 | nodes | `chromemcp node` on another machine — a Mac — runs sessions' Chrome for the server over mutual TLS, so `device=mac` is a real Mac's Chrome with its own GPU and fonts ([Nodes](#nodes)). |
 
 ## Tools
@@ -25,11 +25,12 @@ One Go binary, five parts:
 
 | tool | purpose |
 |---|---|
-| `session_start` | a new Chrome on a fresh profile, or on a copy of an identity's; `mode` headless (default) or headful; `device` profile (`windows`, the default, or `linux`), `timezone`, `locale`; `viewport`, `label`, `url` |
+| `session_start` | a new Chrome on a fresh profile, or on a copy of an identity's; `mode` headless (default) or headful; `device` profile (`windows`, the default, or `linux`), `timezone`, `locale`; `viewport`, `label`, `url`; `extensions` to put in the profile (`1password`) |
 | `session_list` | running and parked sessions (what can be resumed), plus the saved identities |
 | `session_resume` / `session_stop` | relaunch a parked session with its cookies, storage and tabs; park a running one |
 | `session_delete` | close and erase a session |
-| `session_view` | a live-view link for a person to open: noVNC for a headful session here, a screencast for any other |
+| `session_view` | a live-view link for a person to open: noVNC for a headful session here, a screencast for any other; in a client that renders MCP Apps, the view itself as well, in the conversation |
+| `view_ticket` | not for agents, and hidden from them (`_meta.ui.visibility: ["app"]`): what the view in the conversation connects with, asked for by the view itself |
 
 **Identities**
 
@@ -38,6 +39,7 @@ One Go binary, five parts:
 | `identity_list` | the saved identities |
 | `identity_save` | snapshot a session's profile and cookie jar under a name (Chrome is closed cleanly around the copy and started again) |
 | `identity_delete` | remove one |
+| `identity_share` | make identities share one living sign-in for a site (Google by default), so that signing in once serves every session of all of them ([one sign-in for several identities](#one-sign-in-for-several-identities)) |
 
 **Session files** — bytes a page can be given through its file picker,
 deleted with the session
@@ -105,6 +107,7 @@ stalled would hold up every later one.
 claude.ai ──HTTPS──▶ edge ──▶ chromemcp :8787
                                ├─ /             MCP + OAuth
                                ├─ /view/<tok>/  noVNC + websocket ⇄ Xvnc   (headful sessions)
+                               ├─ /app/novnc/   noVNC's modules, for the view in the conversation
                                ├─ /upload/<tok>/ drop page + PUT/POST → sessions/s-…/files/
                                ├─ /healthz
                                └─ sessions/
@@ -211,6 +214,10 @@ claude.ai ──HTTPS──▶ edge ──▶ chromemcp :8787
   after a password cannot arrive before it. Other keys, Ctrl+V on a Mac
   among them, go to the remote as before, and noVNC's own clipboard panel
   is untouched.
+- **The view in the conversation is the same view, not another one**
+  ([below](#the-live-view-in-the-conversation)): the page a host frames
+  connects to the websockets the link's pages use, with a token of the same
+  kind, so everything above holds for it too.
 - **The upload link is the same idea for bytes.** `file_upload_url` mints a
   token of its own — separate from the view tokens, so a link that lets
   someone watch a browser is not a link that lets them put files in it —
@@ -439,6 +446,7 @@ matter:
 | `-idle-park`, `-max-age`, `-max-running` | `CHROMEMCP_IDLE_PARK`, … | 30m, 24h, 6 |
 | `-view-ttl`, `-view-url` | `CHROMEMCP_VIEW_TTL`, `CHROMEMCP_VIEW_URL` | 30m; `-public-url` |
 | `-upload-ttl` | `CHROMEMCP_UPLOAD_TTL` | 1h (upload links; they share `-view-url`) |
+| `-app-tools` | `CHROMEMCP_APP_TOOLS` | `session_view`: the tools whose calls open the live view in the conversation, any of `session_view`, `session_start`, `session_resume`; empty turns it off ([the live view in the conversation](#the-live-view-in-the-conversation)) |
 | `-guidance`, `-guidance-file` | `CHROMEMCP_GUIDANCE`, `CHROMEMCP_GUIDANCE_FILE` | none ([Deployment guidance](#deployment-guidance)) |
 | `-node NAME=URL` | `CHROMEMCP_NODES` (space-separated) | none; repeatable ([Nodes](#nodes)) |
 | `-node-cert`, `-node-key`, `-node-ca` | `CHROMEMCP_NODE_CERT`, `…_KEY`, `…_CA` | the client certificate presented to nodes, and the CA theirs chain to |
@@ -490,6 +498,269 @@ An agent must never be handed a password, and Google's sign-in (passkeys,
 
 Sessions started from an identity work on a *copy*: nothing they do changes
 the identity unless it is saved again.
+
+In claude.ai, step 2 needs no other tab: `session_view` puts the browser in
+the conversation, and "Take control" there is the same as opening the link.
+
+### Security keys at the live view
+
+A site that asks for a security key or a passkey gets Chrome's own dialog,
+on the machine Chrome runs on, where nobody is. The person is at a live view
+somewhere else with the key in their hand. So the request is carried to them
+(`keys.go`):
+
+1. The page calls `navigator.credentials.get` or `create`. The session
+   catches it and sends it to the live view that is open.
+2. The view shows "Use a security key or passkey", with the site that is
+   asking. "Use this computer" makes the request in the viewer's own browser,
+   against whatever that browser has: a USB key, Touch ID, a phone, a
+   password manager.
+3. The answer goes back to the page, which carries on as if the key had been
+   plugged into the remote machine.
+
+"Leave it to the remote browser" hands the request to the session's Chrome,
+as before. So does a view whose browser is not set up (it says so), and so
+does a request that arrives while no view is open.
+
+- **Which sessions.** Headful ones, and any started from an identity: the
+  ones a person signs in through. Not with `disable_passkeys`. An anonymous
+  headless session's pages are left exactly as Chrome made them.
+- **The key answers for the real site only.** The origin sent with a request
+  is the session page's own, read in a script world the page cannot reach,
+  and the viewer's Chrome checks the site's relying-party name against it as
+  it would for a page of its own. A look-alike gets a request in the
+  look-alike's name, which no credential matches.
+- **What is not passed:** the passkey autofill (conditional mediation, which
+  is not a prompt), and a request from a frame inside another site's page.
+  Those stay with the session's Chrome.
+- **Not in the conversation's view.** The view an MCP App draws runs in the
+  client's frame, which is not this server's origin. Open the link.
+
+**The one-time setup is on the browser you watch from.** Chrome lets one
+origin make a WebAuthn request for another only where a policy names that
+origin as a remote desktop client. The origin is the live view's: the scheme
+and host of `-view-url` (or `-public-url`).
+
+| Chrome | what it needs |
+|---|---|
+| 160 and later | the policy `WebAuthenticationRemoteDesktopAllowedOrigins`, listing the view's origin |
+| before 160 | the policy `WebAuthenticationRemoteProxiedRequestsAllowed` set to true, and Chrome started with `--webauthn-remote-proxied-requests-allowed-additional-origin=https://chromemcp.example.com` |
+
+Before 160 the list counts only in a profile that an organization manages
+from the cloud, which is why the older policy and the switch stand in for
+it. Chrome shows its "unsupported command-line flag" bar at each start for
+as long as the switch is there. Setting both policies covers both cases.
+`chrome://policy` shows what Chrome took.
+
+On Linux the policies are a file, `/etc/opt/chrome/policies/managed/chromemcp.json`:
+
+```json
+{
+  "WebAuthenticationRemoteProxiedRequestsAllowed": true,
+  "WebAuthenticationRemoteDesktopAllowedOrigins": ["https://chromemcp.example.com"]
+}
+```
+
+On a Mac they are a configuration profile. Save this as
+`chromemcp-keys.mobileconfig`, with your own origin in it, open it, and
+approve it in System Settings under Device Management:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadType</key><string>Configuration</string>
+  <key>PayloadVersion</key><integer>1</integer>
+  <key>PayloadScope</key><string>System</string>
+  <key>PayloadIdentifier</key><string>com.example.chromemcp.keys</string>
+  <key>PayloadUUID</key><string>8C1B5C0E-0E4B-4C55-9B7A-3D0B3D0C7A11</string>
+  <key>PayloadDisplayName</key><string>Chrome: security keys for the chromemcp live view</string>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadType</key><string>com.google.Chrome</string>
+      <key>PayloadVersion</key><integer>1</integer>
+      <key>PayloadIdentifier</key><string>com.example.chromemcp.keys.chrome</string>
+      <key>PayloadUUID</key><string>2F6D7C0A-5B1E-4E0C-8A43-6E9C1D2B4F22</string>
+      <key>WebAuthenticationRemoteProxiedRequestsAllowed</key><true/>
+      <key>WebAuthenticationRemoteDesktopAllowedOrigins</key>
+      <array><string>https://chromemcp.example.com</string></array>
+    </dict>
+  </array>
+</dict>
+</plist>
+```
+
+Then, until Chrome 160, quit Chrome and start it with the switch:
+
+```sh
+open -a "Google Chrome" --args --webauthn-remote-proxied-requests-allowed-additional-origin=https://chromemcp.example.com
+```
+
+**What the setup grants.** It lets the live view's origin ask your browser
+for a signature in any site's name. Your browser still shows its own prompt,
+naming the site, and a key still wants its touch, so nothing is signed
+without you. But the touch is what stands between this server and a sign-in
+as you: give it only for a site you were expecting to sign in to, in a
+session you are watching.
+
+### A password manager in the session
+
+An extension is part of a profile, so it is part of an identity
+(`extensions.go`). Install it once, sign in to it through the live view,
+`identity_save`, and every session started from that identity has it:
+filling from the vault, with the manager's own check that the page is the
+site the login belongs to, and its passkeys. `session_start
+extensions=["1password"]` begins that.
+
+- **Installing, on this server's Chrome.** The session must be headful. It
+  opens the extension's Chrome Web Store page; the owner clicks "Add to
+  Chrome" in the live view and confirms Chrome's prompt, which the noVNC
+  view shows like the rest of the window. Google Chrome on Linux has no way
+  to be told, for one profile, to install an extension by itself.
+- **Installing, on a Mac node.** The screencast shows pages only, so there
+  Chrome installs the extension itself: a file in the profile's `External
+  Extensions` directory names the Web Store's update URL, Chrome fetches the
+  extension at startup, and the server turns it on from a tab nobody sees.
+  It takes under a minute. The node says it can with `extensions` among the
+  `features` of `GET /v1/info`; an older node is refused.
+- **Using it at the screencast view.** A toolbar is not a page, so the view
+  has a button for each extension, which opens the extension's popup as a
+  tab. Its other pages (a welcome page, an unlock prompt, a window it opens
+  to save a passkey) appear among the view's tabs. What it draws inside a
+  page, like the menu under a login field, is in the picture already.
+- **Updates.** A session's Chrome is normally started with
+  `--disable-background-networking`, which also stops Chrome fetching
+  extensions and their updates. A profile that holds an extension is started
+  without it (`chrome.go`).
+- **With security keys.** The extension wraps the page's WebAuthn calls
+  after the server's own shim, so it is asked first, and what it does not
+  answer goes on to the live view.
+- **Agents are kept off its pages, as a courtesy.** The browser tools do not
+  adopt an extension's page as a tab and refuse to navigate to one. That is
+  not a wall: an agent still drives the pages the extension fills in, and
+  the DevTools passthrough reaches everything in the browser. The limit that
+  holds is the account the extension is signed in to. Give it one that sees
+  only what an agent may use: a separate account, or a vault shared for the
+  purpose.
+
+### One sign-in for several identities
+
+An identity is a snapshot, and a session works on a copy of it. Whatever the
+session's Chrome does to its cookies afterwards is lost with the session,
+unless the identity is saved again. A site that rotates its sign-in cookies
+as they are used (Google does) therefore sees each new session arrive with
+older cookies than the last one left with, and sooner or later asks for the
+password again. And a sign-in done in one device's identity does nothing for
+another's.
+
+`identity_share identities=["me","me-mac"]` makes those identities share one
+living sign-in (`shared.go`). It is a jar on the server, in
+`<identities-dir>/.shared`, holding the named sites' cookies as last seen in
+any session. The sites default to `google.com` and `youtube.com`; `domains`
+names others, and `name` keeps several jars apart.
+
+- A session started from a member identity takes the jar's cookies over its
+  snapshot's before it loads a page.
+- While it runs it trades with the jar every 30 seconds, and once more as
+  it is parked: what changed in its Chrome goes to the jar, and what changed
+  in the jar comes to its Chrome. A sign-in done in one session reaches the
+  others that are running within a minute, on this server or on a node.
+- `identity_save` of a member puts its cookies in the jar too.
+- Only the named sites' cookies are shared. Other sites, local storage and
+  whatever a bot check left for one device stay each session's own.
+- A cookie that disappears from one session (a sign-out) is not removed
+  from the others.
+- `identity_share name=google remove=true` ends it. The identities keep
+  their own snapshots.
+
+Whether a site accepts on one device the cookies it issued to another is
+the site's decision. One that binds a sign-in to the device it was made on
+will ask again on the other, shared jar or not.
+
+### The live view in the conversation
+
+`session_view` is also an [MCP App](https://modelcontextprotocol.io/extensions/apps/overview):
+its tool names a `ui://` resource, and a client that renders apps — claude.ai,
+Claude Desktop, the mobile apps — loads that resource, one HTML document
+(`appview.html`), in a sandboxed frame beside the call and shows the session
+there. A client that does not render apps sees the tool as it always was. The
+link is still in the result either way, and opens the same view in a tab of
+its own.
+
+What the view does:
+
+- **Watch, then take control.** It opens watching: nothing a person does over
+  it reaches the browser, and the conversation scrolls under the pointer as
+  usual. A click on the screen, or "Take control", gives the browser their
+  mouse and keyboard; "Release" takes them back. The model's context is told
+  of each (`ui/update-model-context`), with the advice to read the page again
+  before acting on what it saw earlier, and "Done" also says so in the
+  conversation (`ui/message`), where the host takes messages from a view.
+- **Two ways to show a session**, the same two the link has. A headful
+  session here is shown as its whole display by noVNC's client — Chrome's own
+  window, with its tabs, address bar, menus and dialogs — whose modules the
+  page imports from this server (`/app/novnc/`). Any other session is shown
+  as the page alone, a screencast, and since there is then no browser window
+  around it the view has its own: back, forward, reload, an address bar, tabs
+  to pick, open and close. A session that has both can be switched between
+  them.
+- **The clipboard, both ways.** Paste is the link's paste (above). Copy
+  comes back to the viewer's own clipboard: from a view of the page alone,
+  what is selected in it at Ctrl+C (Cmd+C on a Mac), read by the server and
+  never a password field's; from a whole display, what the session's Chrome
+  put on the display's clipboard at its own shortcut.
+- **Touch.** A tap clicks, a drag scrolls, a long press is the right button,
+  and a keyboard button brings up the phone's keyboard, whose text is
+  inserted as it is committed.
+- **Expand.** Where the host offers a full-screen mode the view asks for it
+  (`ui/request-display-mode`) and fills what it is given; in the conversation
+  it is as tall as the session's screen is at the width there is.
+- **One view of a session at a time.** Each call leaves a view in the
+  conversation. Only the newest is connected; the others say so and can take
+  the session back. A view out of sight for two minutes, or with nothing
+  happening for twenty, lets go and says "Paused": a connected view keeps a
+  session from being parked, and a conversation left open in a tab would
+  otherwise keep it for ever.
+- **A parked or deleted session** is shown as that. Looking at an old
+  conversation does not start a Chrome, nor park the session in use to make
+  room for it; "Start it again" does, when asked.
+
+How it gets there:
+
+- The tool's `_meta.ui.resourceUri` names the resource, whose address carries
+  a hash of the page, since hosts cache by it; earlier addresses are still
+  served, for conversations that hold them. The resource's `_meta.ui.csp`
+  declares this server's origin (`-view-url`) for connections and for
+  scripts, and nothing else: the page has no other dependency, and speaks the
+  host's protocol (JSON-RPC over `postMessage`) itself.
+- What a view connects with is a **ticket**: a view token and what it opens.
+  One rides in the `_meta` of the result of each tool named in `-app-tools`
+  (`_meta`, not `structuredContent`, which some clients show a model in place
+  of the result's text). `view_ticket` issues another whenever a view starts
+  again or its token has run out — a conversation reopened next week holds
+  last week's result — and resumes a parked session only when told to. A
+  host that hands a view nothing but the result's text still works: the link
+  is in it.
+- The server's side of it is the link's: `/view/<tok>/cast.ws` and
+  `/view/<tok>/ws`, which take a websocket from any origin since the token is
+  the whole authentication, and `/view/<tok>/paste`, which takes a request
+  from another origin only when it carries the view's own header
+  (`X-Chromemcp-View`), which a browser lets a page send only after asking
+  (a preflight).
+
+`-app-tools` says which tools open it. `session_view` alone is the default:
+the agent calls it when a person should look. Adding `session_start` (and
+`session_resume`) puts a browser in the conversation at every start, which
+suits watching an agent work; it also means a client draws a frame for every
+session, wanted or not.
+
+What it cannot do is what a frame in someone else's page cannot. It has no
+say over the viewer's browser, so whatever needs that browser's leave for
+this server's own origin is done at the link, in a tab of its own. And on a
+session with no display, Chrome's own dialogs and menus are not in the
+picture, as with the screencast link.
 
 ### What it logs
 
@@ -644,18 +915,24 @@ server ── mutual TLS ──▶ tailscale serve --tcp 9310 ──▶ chromemc
   viewer's mouse, wheel and keys go back as `Input.dispatch*`, and a paste as
   typing (see the live view above). It follows tabs as they open (a sign-in
   popup), lists them to switch between, and brings the one it shows to the
-  front. It cannot reach what the page never sees: a native dialog, a passkey
-  on the machine's own authenticator. Any session without a display gets
-  one, headless sessions here included.
-- **`disable_passkeys` for a session someone will sign in through.** A
-  security-key or passkey request opens the browser's own WebAuthn dialog,
-  which no live view can show, and which on a Mac node holds the page's
-  input while it waits (Google's 2-Step Verification, "Try another way"
-  unclickable). With `session_start disable_passkeys=true` the session's
-  pages see no WebAuthn at all (`passkeys.go`: no `PublicKeyCredential`,
-  `navigator.credentials` refusing any `publicKey` request at once), so the
-  site offers its other methods. Opt-in, because a Chrome without WebAuthn
-  is itself unusual.
+  front. It cannot reach what the page never sees: a native dialog, the
+  browser's toolbar. Two things that used to be out of reach have their own
+  way in: a security-key request is passed to the viewer's browser
+  ([security keys](#security-keys-at-the-live-view)), and an extension's
+  popup opens as a tab from a button in the view
+  ([a password manager](#a-password-manager-in-the-session)). Any session
+  without a display gets one, headless sessions here included.
+- **`disable_passkeys` where a key cannot be passed.** A security-key or
+  passkey request that is not passed to the live view opens the browser's
+  own WebAuthn dialog, which no live view can show, and which on a Mac node
+  holds the page's input while it waits (Google's 2-Step Verification, "Try
+  another way" unclickable). That is still what happens when the viewer's
+  browser has not been set up to pass keys. With `session_start
+  disable_passkeys=true` the session's pages see no WebAuthn at all
+  (`passkeys.go`: no `PublicKeyCredential`, `navigator.credentials` refusing
+  any `publicKey` request at once), so the site offers its other methods,
+  and nothing is passed to the view either. Opt-in, because a Chrome without
+  WebAuthn is itself unusual.
 - **Forgotten sessions are reaped on the node.** The server deletes a
   session it is done with, but one whose record it lost (its sessions
   directory is scratch space, gone with the pod) would keep its profile —
@@ -770,9 +1047,53 @@ as on Linux and as on a Mac, then a key straight after it. It checks that the
 session's field gets the text and then the key, and that the viewer says so.
 `TestPasteViewerNoVNC` does the same through noVNC's own page on a headful
 session, but only with `CHROMEMCP_TEST_NOVNC` set to a noVNC directory and an
-Xvnc at hand, which only a workstation has. They skip themselves where there
+Xvnc at hand, which only a workstation has. `TestAppRegistry` reads the live
+view's declarations as a host does; `TestAppView` frames the app's page from
+another origin, under the strictest content security policy its resource's
+declaration allows, in a page that does a host's half of the protocol, and
+goes through it as a person would: the click that takes control and goes no
+further, a click, typing, a paste and a copy, the address bar, tabs, full
+screen, "Done", a newer view taking over, a parked session left parked and
+then resumed, a deleted one. `TestAppViewFromText` gives a view only the
+result's words, then takes the server away and checks that the view stops
+trying. `TestAppViewRFB` does the whole display, noVNC's modules
+imported across origins, a paste posted across them and a copy brought
+back, under the same conditions as `TestPasteViewerNoVNC`. `TestCastViewControls` and
+`TestPasteAcrossOrigins` check the server's side of those alone.
+`TestAppReferenceHost` is the check on all of that, since the page speaks
+the host's protocol by hand: it runs the app, unchanged, in the reference
+host — `examples/basic-host` of
+[modelcontextprotocol/ext-apps](https://github.com/modelcontextprotocol/ext-apps),
+which is the SDK's own bridge behind a sandbox page of another origin — and
+goes through the handshake, the policy made from the resource's declaration,
+the frame's height, control and the model's context, full screen, a link, a
+parked session resumed through the host's tool call, a second view, and the
+teardown. It needs that example built (`npm install`, then `vite build` once
+with `INPUT=index.html` and once with `INPUT=sandbox.html`), its directory in
+`CHROMEMCP_TEST_BASIC_HOST`, node 24 to run its `serve.ts`, and port 8081,
+which the example's page has built in, free. They skip themselves where there
 is no Chrome, as in the image's build stage; `CHROMEMCP_TEST_NO_CHROME=1`
 skips them anywhere.
+
+`TestKeysRelay` asks a page for a key with a stand-in for the live view on
+the other end of the websocket: with no view the session's own (virtual)
+authenticator answers; a view that can answer is sent the request as JSON
+with the page's real origin, and its answer becomes a credential the page
+can use; an error, a refusal, the page's own abort and a second view are
+each carried the right way; and the wrapped functions look native to the
+page. `TestKeysViewer` puts a second Chrome at the screencast view, with a
+virtual key of its own, and registers and signs in through the buttons a
+person would press; `TestKeysViewerNoVNC` does the same at noVNC's page on
+a headful session. Both skip unless this machine's Chrome has the policy
+that lets a page pass keys (above; the test adds the switch itself).
+`TestSharedExchange` is the jar's arithmetic alone, and `TestSharedSignIn`
+runs it between real sessions: the first one fills the jar, the next starts
+from it, a change in one running session reaches the other, and a park
+trades once more. `TestStartExtensions`, `TestProfileExtensions` and
+`TestExtensionTabsAreNotTheSessions` cover what `extensions` accepts, where
+a profile is found to hold one, and that an extension's page is neither
+adopted as a tab nor navigated to. Installing a real extension is not in the
+suite: it needs the Web Store.
 
 ## Licence
 

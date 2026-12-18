@@ -68,8 +68,12 @@ type chromeLaunch struct {
 	DisableFeatures []string
 	ExtraFlags      []string
 	Env             []string // extra environment, "K=V"
-	Verbose         bool
-	Logf            func(string, ...any)
+	// Extensions says the profile has extensions, or is about to: Chrome
+	// may then use the network in the background, which is how it fetches
+	// them and their updates. launchChrome sets it from the profile.
+	Extensions bool
+	Verbose    bool
+	Logf       func(string, ...any)
 }
 
 // chromeProc is a running Chrome, this process's child.
@@ -104,11 +108,18 @@ func (l *chromeLaunch) flags() []string {
 		"--hide-crash-restore-bubble",
 		"--disable-session-crashed-bubble",
 		"--disable-features=" + strings.Join(append([]string{"Translate", "MediaRouter"}, l.DisableFeatures...), ","),
-		"--disable-background-networking",
 		"--disable-component-update",
 		"--disable-dev-shm-usage",
 		"--window-position=0,0",
 		fmt.Sprintf("--window-size=%d,%d", l.Width, l.Height),
+	}
+	if !l.Extensions {
+		// No fetching on Chrome's own account: variations, Safe Browsing
+		// lists, the preinstalled extensions. It also stops Chrome fetching
+		// an extension's updates (its updater asks exactly this switch), and
+		// an extension the profile names for install (extensions.go), so a
+		// profile with extensions goes without it.
+		args = append(args, "--disable-background-networking")
 	}
 	if hostOS == "darwin" {
 		// Chrome on macOS keeps its cookie key in the login keychain, and
@@ -153,6 +164,9 @@ func launchChrome(ctx context.Context, l *chromeLaunch) (*chromeProc, error) {
 		os.Remove(filepath.Join(l.UserDataDir, f))
 	}
 	os.Remove(filepath.Join(l.UserDataDir, "DevToolsActivePort"))
+	if profileHasExtensions(l.UserDataDir) {
+		l.Extensions = true
+	}
 
 	cmd := exec.Command(l.Exe, l.flags()...)
 	cmd.Env = os.Environ()

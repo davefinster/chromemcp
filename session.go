@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,9 +65,12 @@ type managerConfig struct {
 	MaxRunning    int
 	ViewTTL       time.Duration
 	UploadTTL     time.Duration
-	ViewBase      string        // base URL for the links this server hands out: live views and uploads
-	Nodes         []*nodeClient // machines that run sessions for devices this one cannot (remote.go)
-	Verbose       bool
+	// KeysEverywhere passes security-key requests to the live view from
+	// every session, not only the ones a person signs in through (keys.go).
+	KeysEverywhere bool
+	ViewBase       string        // base URL for the links this server hands out: live views and uploads
+	Nodes          []*nodeClient // machines that run sessions for devices this one cannot (remote.go)
+	Verbose        bool
 }
 
 // sessionMeta is what survives in session.json: enough to list a parked
@@ -85,7 +89,10 @@ type sessionMeta struct {
 	Locale   string    `json:"locale,omitempty"`   // Chrome's --lang; "" is the server's
 	Node     string    `json:"node,omitempty"`     // the node its Chrome runs on (remote.go); "" is this server
 	// NoPasskeys hides WebAuthn from the session's pages (passkeys.go).
-	NoPasskeys bool     `json:"no_passkeys,omitempty"`
+	NoPasskeys bool `json:"no_passkeys,omitempty"`
+	// Extensions are the extensions the session was started with
+	// (extensions.go), by name.
+	Extensions []string `json:"extensions,omitempty"`
 	LastURL    string   `json:"last_url,omitempty"`
 	LastTitle  string   `json:"last_title,omitempty"`
 	Tabs       []string `json:"tabs,omitempty"` // URLs open when parked, reopened on resume
@@ -174,6 +181,8 @@ type session struct {
 	hand       *handLink    // the hand's own DevTools connection (human.go), under mu
 	typer      *typist      // how this session types (typing.go), under mu
 	viewers    atomic.Int32 // open live-view connections
+	keyRelay   keyRelay     // security-key requests on their way to a live view (keys.go); its own lock
+	share      *shareSync   // the trading with a shared sign-in's jar while it runs (shared.go), under mu
 	lastUsed   atomic.Int64 // unix nanos; the meta's copy is written on park
 	// What the live view reads, kept outside s.mu, because an agent's action
 	// holds s.mu for as long as it runs. The live view must not wait on that
@@ -208,6 +217,9 @@ type tab struct {
 	alias  string
 	ctx    context.Context
 	cancel context.CancelFunc
+	// extension: the tab is showing an extension's own page, which is the
+	// person's and not the session's to use (syncTabs sets it, under s.mu).
+	extension bool
 
 	mu      sync.Mutex
 	console []consoleEntry
@@ -243,6 +255,7 @@ func (t *tab) takeDialogs() []string {
 type manager struct {
 	cfg        *managerConfig
 	identities *identityStore
+	shared     *sharedStore // the sign-ins identities share (shared.go)
 	views      *viewTokens
 	uploads    *uploadTokens
 
@@ -292,7 +305,7 @@ func newManager(cfg *managerConfig) (*manager, error) {
 		return nil, err
 	}
 	m := &manager{
-		cfg: cfg, identities: ids, sessions: map[string]*session{},
+		cfg: cfg, identities: ids, shared: newSharedStore(cfg.IdentitiesDir), sessions: map[string]*session{},
 		views:   newViewTokens(cfg.ViewTTL),
 		uploads: newUploadTokens(cfg.UploadTTL),
 	}
@@ -344,6 +357,7 @@ type startOptions struct {
 	Timezone   string
 	Locale     string
 	NoPasskeys bool
+	Extensions []string
 }
 
 var localeRe = regexp.MustCompile(`^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$`)
@@ -393,6 +407,25 @@ func (m *manager) start(ctx context.Context, o startOptions) (*session, error) {
 	if o.Locale != "" && !localeRe.MatchString(o.Locale) {
 		return nil, fmt.Errorf("locale %q: want a language tag such as en-US or de-DE", o.Locale)
 	}
+	if o.Extensions, err = resolveExtensions(o.Extensions); err != nil {
+		return nil, err
+	}
+	if len(o.Extensions) > 0 {
+		// How an extension gets in depends on where Chrome runs
+		// (extensions.go): a node's Chrome installs it itself, this
+		// server's waits for the owner at the live view's screen.
+		if node != nil {
+			info, err := node.getInfo(ctx, 0)
+			if err != nil {
+				return nil, err
+			}
+			if !slices.Contains(info.Features, nodeFeatureExtensions) {
+				return nil, fmt.Errorf("node %s runs chromemcp %s, whose Chrome cannot fetch extensions; update the node first", node.name, info.Version)
+			}
+		} else if o.Mode != modeHeadful {
+			return nil, errors.New("extensions on this device are installed by the owner at the live view, from Chrome's own prompt: use mode \"headful\"")
+		}
+	}
 
 	id := newSessionID()
 	callSession(ctx, id)
@@ -405,6 +438,7 @@ func (m *manager) start(ctx context.Context, o startOptions) (*session, error) {
 		ID: id, Label: o.Label, Mode: o.Mode, Identity: o.Identity,
 		Created: now, LastUsed: now, Width: o.Width, Height: o.Height,
 		Device: o.Device, Timezone: o.Timezone, Locale: o.Locale, NoPasskeys: o.NoPasskeys,
+		Extensions: o.Extensions,
 	}}
 	if node != nil {
 		s.meta.Node = node.name
@@ -416,17 +450,24 @@ func (m *manager) start(ctx context.Context, o startOptions) (*session, error) {
 			os.RemoveAll(dir)
 			return nil, fmt.Errorf("seeding profile from identity %q: %w", o.Identity, err)
 		}
-		// On a node the profile is Chrome's there: send it, and keep only
-		// the cookie jar here, which is the server's to import at launch.
-		if node != nil {
-			stage(ctx, "sending the profile to node %s", node.name)
-			err := node.pushProfile(ctx, id, s.profileDir())
-			os.RemoveAll(s.profileDir())
-			if err != nil {
-				node.remove(context.Background(), id)
-				os.RemoveAll(dir)
-				return nil, fmt.Errorf("sending identity %q to node %s: %w", o.Identity, node.name, err)
-			}
+	}
+	if node != nil && len(o.Extensions) > 0 {
+		// Named in the profile, for the node's Chrome to install at startup.
+		if err := writeExternalExtensions(s.profileDir(), o.Extensions); err != nil {
+			os.RemoveAll(dir)
+			return nil, err
+		}
+	}
+	// On a node the profile is Chrome's there: send it, and keep only the
+	// cookie jar here, which is the server's to import at launch.
+	if node != nil && (o.Identity != "" || len(o.Extensions) > 0) {
+		stage(ctx, "sending the profile to node %s", node.name)
+		err := node.pushProfile(ctx, id, s.profileDir())
+		os.RemoveAll(s.profileDir())
+		if err != nil {
+			node.remove(context.Background(), id)
+			os.RemoveAll(dir)
+			return nil, fmt.Errorf("sending the profile to node %s: %w", node.name, err)
 		}
 	}
 	if err := s.saveMeta(); err != nil {
@@ -858,6 +899,7 @@ func (s *session) launch(ctx context.Context) error {
 		Height:      h,
 		NoSandbox:   cfg.NoSandbox,
 		ExtraFlags:  append(append([]string(nil), cfg.ChromeFlags...), dev.chromeFlags(ver)...),
+		Extensions:  len(s.meta.Extensions) > 0,
 		Verbose:     cfg.Verbose,
 		Logf:        logf,
 	}
@@ -919,12 +961,21 @@ func (s *session) launch(ctx context.Context) error {
 	}
 	// The device profile goes on before anything connects, so the first
 	// tab carries it from its first request.
-	emu, err := startEmulator(ctx, proc.wsURL(), &emulationSpec{
+	spec := &emulationSpec{
 		UserAgent: dev.userAgentOverride(ver),
 		Metrics:   dev.metrics(w, h, s.meta.Mode == modeHeadless),
 		Script:    s.initScript(dev, ver),
 		CHHeaders: dev.clientHintHeaders(ver),
-	}, logf)
+	}
+	if s.keysOn() {
+		// Security-key requests go to the live view (keys.go): a shim in
+		// each page, and its trusted half in a world of its own.
+		ev := newKeysEvent()
+		spec.Script += "\n" + keysShimScript(ev)
+		spec.World, spec.WorldScript = keysWorld, keysIsolatedScript(ev)
+		spec.Binding, spec.OnBinding = keysBinding, s.keyCall
+	}
+	emu, err := startEmulator(ctx, proc.wsURL(), spec, logf)
 	if err != nil {
 		proc.stop(2 * time.Second)
 		if disp != nil {
@@ -988,6 +1039,9 @@ func (s *session) launch(ctx context.Context) error {
 		if err := s.importCookies(cctx); err != nil {
 			logf("session %s: %v", s.meta.ID, err)
 		}
+		// And over it, for the sites its identity shares a sign-in for,
+		// what the other sessions have left there since (shared.go).
+		s.startShare(cctx, true)
 		// Then the tabs that were open when the session was parked: the
 		// first in the tab Chrome opened, the rest as new ones.
 		if len(s.meta.Tabs) > 0 {
@@ -1011,6 +1065,19 @@ func (s *session) launch(ctx context.Context) error {
 	if err := connect(); err != nil {
 		s.park()
 		return err
+	}
+	if node != nil && len(s.meta.Extensions) > 0 {
+		// Chrome on the node installs them in its own time, and leaves them
+		// off; nothing waits for that.
+		go func(id, wsURL string, names []string) {
+			ectx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			if err := enableExtensions(ectx, wsURL, names, logf); err != nil {
+				logf("session %s: extensions: %v", id, err)
+				return
+			}
+			logf("session %s: extensions on: %s", id, strings.Join(names, ", "))
+		}(s.meta.ID, proc.wsURL(), s.meta.Extensions)
 	}
 	return nil
 }
@@ -1042,7 +1109,7 @@ func (s *session) park() {
 					s.meta.Tabs = nil
 					for _, t := range s.sortedTabs() {
 						for _, info := range infos {
-							if info.TargetID == t.id && info.URL != "" && info.URL != "about:blank" && !strings.HasPrefix(info.URL, "chrome://") {
+							if info.TargetID == t.id && info.URL != "" && info.URL != "about:blank" && !strings.HasPrefix(info.URL, "chrome://") && !extensionPage(info.URL) {
 								s.meta.Tabs = append(s.meta.Tabs, info.URL)
 							}
 						}
@@ -1054,10 +1121,13 @@ func (s *session) park() {
 				cancel()
 			}
 		}
+		// The shared sign-in gets what this Chrome ends with.
+		s.stopShare(s.chrome.Alive())
 		// A clean exit where Chrome grants one, so the profile's databases
 		// are consistent for a resume or an identity snapshot.
 		s.chrome.stop(5 * time.Second)
 	}
+	s.stopShare(false)
 	s.closeHand()
 	if s.emu != nil {
 		s.emu.close()
@@ -1106,7 +1176,14 @@ func (s *session) syncTabs(ctx context.Context) error {
 			delete(s.closing, info.TargetID)
 		}
 		seen[info.TargetID] = true
-		if _, ok := s.tabs[info.TargetID]; ok {
+		// An extension's own page is the person's (extensions.go): one that
+		// opens is never adopted, and a tab that went to one is kept -- to
+		// drop it would close it -- but is not handed out (resolveTab).
+		if t, ok := s.tabs[info.TargetID]; ok {
+			t.extension = extensionPage(info.URL)
+			continue
+		}
+		if extensionPage(info.URL) {
 			continue
 		}
 		if err := s.adopt(ctx, info.TargetID); err != nil {
@@ -1120,12 +1197,12 @@ func (s *session) syncTabs(ctx context.Context) error {
 			t.cancel()
 		}
 	}
-	if _, ok := s.tabs[s.current]; !ok {
+	if t, ok := s.tabs[s.current]; !ok || t.extension {
 		s.setCurrent("")
-		// The oldest surviving tab.
+		// The oldest surviving tab that is the session's to use.
 		var best *tab
 		for _, t := range s.tabs {
-			if best == nil || t.seq < best.seq {
+			if !t.extension && (best == nil || t.seq < best.seq) {
 				best = t
 			}
 		}
@@ -1220,15 +1297,19 @@ func (s *session) newTab(ctx context.Context, url string) (*tab, error) {
 // Caller holds s.mu.
 func (s *session) resolveTab(ref string) (*tab, error) {
 	if ref == "" {
-		if t, ok := s.tabs[s.current]; ok {
+		if t, ok := s.tabs[s.current]; ok && !t.extension {
 			return t, nil
 		}
-		return nil, errors.New("the session has no tabs; browser_tab_new opens one")
+		return nil, errors.New("the session has no tab of its own to use; browser_tab_new opens one")
 	}
-	if id, ok := s.aliases[ref]; ok {
-		return s.tabs[id], nil
+	t, ok := s.tabs[s.aliases[ref]]
+	if !ok {
+		t, ok = s.tabs[target.ID(ref)]
 	}
-	if t, ok := s.tabs[target.ID(ref)]; ok {
+	if ok && t.extension {
+		return nil, fmt.Errorf("tab %s is showing a browser extension's own page, which is the owner's to use, at the live view (session_view)", t.alias)
+	}
+	if ok {
 		return t, nil
 	}
 	return nil, fmt.Errorf("no tab %q in session %s (browser_tabs lists them)", ref, s.meta.ID)

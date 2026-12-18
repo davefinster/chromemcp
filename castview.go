@@ -17,8 +17,12 @@ package main
 // Chrome renders only that one; and then tells the session its idea of the
 // front tab is stale, so the agent's next action brings its own tab back.
 //
-// What it cannot do is what the page never sees: a native dialog, a passkey
-// on the machine's own authenticator, the browser's own menus.
+// What it cannot do is what the page never sees: a native dialog, the
+// browser's own menus and toolbar. Two of those have a way round. A request
+// for a security key is passed to the viewer's own browser (keys.go). And an
+// extension's pages are tabs here like any other -- its prompts, which open
+// as windows of their own, and its toolbar popup, which the view has a
+// button for in place of the toolbar it cannot show (extensions.go).
 
 import (
 	"bytes"
@@ -30,6 +34,7 @@ import (
 	"fmt"
 	"image/jpeg"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,7 +46,7 @@ import (
 
 // castIn is one message from the viewer page.
 type castIn struct {
-	T          string  `json:"t"`              // mouse, wheel, key, paste, tab
+	T          string  `json:"t"`              // mouse, wheel, key, text, paste, copy, tab, newtab, closetab, nav, ext
 	Type       string  `json:"type,omitempty"` // mousePressed/Released/Moved; keyDown/keyUp
 	X          float64 `json:"x,omitempty"`
 	Y          float64 `json:"y,omitempty"`
@@ -56,6 +61,8 @@ type castIn struct {
 	Text       string  `json:"text,omitempty"`
 	Modifiers  int64   `json:"modifiers,omitempty"`
 	ID         string  `json:"id,omitempty"`
+	Action     string  `json:"action,omitempty"` // nav: back, forward, reload, goto
+	URL        string  `json:"url,omitempty"`    // nav goto
 }
 
 type castTab struct {
@@ -78,6 +85,8 @@ type caster struct {
 	pages   map[target.ID]*target.Info
 	order   []target.ID // oldest first
 	lastErr string
+	exts    map[string]extensionInfo // the extensions offered as buttons, by id
+	listing bool                     // a listing of them is under way
 }
 
 // cast serves the view's websocket.
@@ -127,6 +136,16 @@ func (h *viewHandler) cast(w http.ResponseWriter, r *http.Request, sid string) {
 		c.Close(websocket.StatusInternalError, err.Error())
 		return
 	}
+	go v.sendExtensions()
+	// A view of a browser that has closed -- parked, stopped, crashed --
+	// would show its last frame for ever, and count as someone watching.
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-cc.closed:
+			c.Close(websocket.StatusGoingAway, "the session's browser closed")
+		}
+	}()
 	// Keep the session marked in use while someone is watching.
 	go func() {
 		t := time.NewTicker(time.Minute)
@@ -179,8 +198,11 @@ func (v *caster) start(current target.ID) error {
 	return v.attach(pick)
 }
 
+// addLocked takes in a page the view can show: any tab but Chrome's own
+// pages. An extension's page is one of them, for the person watching (the
+// session's own tools leave those alone, extensions.go).
 func (v *caster) addLocked(info *target.Info) {
-	if info == nil || info.Type != "page" || internalTarget(info) {
+	if info == nil || info.Type != "page" || (internalTarget(info) && !extensionPage(info.URL)) {
 		return
 	}
 	if _, ok := v.pages[info.TargetID]; !ok {
@@ -265,9 +287,15 @@ func (v *caster) handle(m *cdproto.Message) {
 		_, isPage := v.pages[ev.TargetInfo.TargetID]
 		v.mu.Unlock()
 		// A tab that opens while someone is watching is almost always the
-		// one they need to see: a sign-in popup, a link opened in a new tab.
+		// one they need to see: a sign-in popup, a link opened in a new tab,
+		// a password manager asking to be unlocked.
 		if isPage && !known {
 			go v.attach(ev.TargetInfo.TargetID)
+		}
+		// An extension showing a page of its own may have just been
+		// installed or turned on.
+		if isPage && !known && extensionPage(ev.TargetInfo.URL) {
+			go v.sendExtensions()
 		}
 	case "Target.targetInfoChanged":
 		var ev target.EventTargetInfoChanged
@@ -277,6 +305,9 @@ func (v *caster) handle(m *cdproto.Message) {
 		v.mu.Lock()
 		if _, ok := v.pages[ev.TargetInfo.TargetID]; ok {
 			v.pages[ev.TargetInfo.TargetID] = ev.TargetInfo
+		} else {
+			// A tab that began on one of Chrome's own pages and has left it.
+			v.addLocked(ev.TargetInfo)
 		}
 		v.mu.Unlock()
 		v.sendTabs()
@@ -337,6 +368,65 @@ func (v *caster) sendTabs() {
 	v.ws.Write(v.ctx, websocket.MessageText, b)
 }
 
+// sendExtensions tells the viewer which extensions it can open the popup
+// of. Asking Chrome takes a moment and a hidden tab or two, so it is done
+// beside the view, and once at a time.
+func (v *caster) sendExtensions() {
+	v.mu.Lock()
+	if v.listing {
+		v.mu.Unlock()
+		return
+	}
+	v.listing = true
+	v.mu.Unlock()
+	ctx, cancel := context.WithTimeout(v.ctx, 20*time.Second)
+	list, err := listExtensions(ctx, v.cc)
+	cancel()
+	v.mu.Lock()
+	v.listing = false
+	if err == nil {
+		v.exts = map[string]extensionInfo{}
+		for _, e := range list {
+			v.exts[e.ID] = e
+		}
+	}
+	v.mu.Unlock()
+	if err != nil {
+		// A Chrome too old for a hidden tab, or one going away: no buttons.
+		return
+	}
+	if list == nil {
+		list = []extensionInfo{}
+	}
+	b, _ := json.Marshal(map[string]any{"t": "ext", "list": list})
+	v.ws.Write(v.ctx, websocket.MessageText, b)
+}
+
+// openExtension shows an extension's toolbar popup as a tab: the tab it
+// already has, or a new one, which the view follows as it does any other.
+func (v *caster) openExtension(id string) {
+	v.mu.Lock()
+	e, ok := v.exts[id]
+	var have target.ID
+	if ok {
+		u := "chrome-extension://" + e.ID + "/" + e.Popup
+		for _, tid := range v.order {
+			if strings.HasPrefix(v.pages[tid].URL, u) {
+				have = tid
+			}
+		}
+	}
+	v.mu.Unlock()
+	switch {
+	case !ok:
+		v.note("That extension is not in this browser any more.")
+	case have != "":
+		go v.attach(have)
+	default:
+		v.cc.send(v.ctx, "", "Target.createTarget", map[string]any{"url": "chrome-extension://" + e.ID + "/" + e.Popup})
+	}
+}
+
 // input replays one of the viewer's actions on the tab it is showing.
 func (v *caster) input(in castIn) {
 	v.mu.Lock()
@@ -350,6 +440,24 @@ func (v *caster) input(in castIn) {
 		if ok {
 			go v.attach(target.ID(in.ID))
 		}
+		return
+	case "newtab":
+		// It is shown as soon as Chrome reports it (handle).
+		v.cc.send(v.ctx, "", "Target.createTarget", map[string]any{"url": "about:blank"})
+		return
+	case "closetab":
+		v.mu.Lock()
+		_, ok := v.pages[target.ID(in.ID)]
+		last := len(v.order) < 2
+		v.mu.Unlock()
+		// Not the last one: Chrome would go with it, and the session's
+		// tools expect a tab.
+		if ok && !last {
+			v.cc.send(v.ctx, "", "Target.closeTarget", map[string]any{"targetId": in.ID})
+		}
+		return
+	case "ext":
+		v.openExtension(in.ID)
 		return
 	}
 	if sid == "" {
@@ -394,10 +502,94 @@ func (v *caster) input(in castIn) {
 			p["text"], p["unmodifiedText"] = in.Text, in.Text
 		}
 		v.cc.send(v.ctx, sid, "Input.dispatchKeyEvent", p)
+	case "text":
+		// What a keyboard with no keys to report commits: a phone's, an
+		// input method's. One insertion, as a paste is.
+		if in.Text != "" && len(in.Text) <= pasteMax {
+			v.cc.send(v.ctx, sid, "Input.insertText", map[string]any{"text": in.Text})
+		}
 	case "paste":
 		// In line with the keys around it, so an Enter after it waits.
 		v.paste(sid, in.Text)
+	case "copy":
+		v.copy(sid)
+	case "nav":
+		v.nav(sid, in)
 	}
+}
+
+// selectionProbe is the text a copy would take: a field's selection (never
+// a password's, which a browser does not copy either), else the page's.
+const selectionProbe = `(() => {
+  let e = document.activeElement;
+  while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
+  if (e && (e.tagName === 'TEXTAREA' || e.tagName === 'INPUT')) {
+    if (e.type === 'password') return '';
+    try { if (e.selectionStart !== e.selectionEnd) return e.value.substring(e.selectionStart, e.selectionEnd); } catch (_) {}
+  }
+  return String(window.getSelection() || '');
+})()`
+
+// copy sends the viewer what is selected in the tab it shows, for its own
+// clipboard: the other half of paste. The session's clipboard is not read.
+func (v *caster) copy(sid target.SessionID) {
+	v.mu.Lock()
+	id := v.target
+	v.mu.Unlock()
+	ctx, cancel := context.WithTimeout(v.ctx, 5*time.Second)
+	defer cancel()
+	var text string
+	if err := evalIsolated(ctx, v.cc, sid, id, selectionProbe, &text); err != nil {
+		v.note("Nothing was copied: " + err.Error())
+		return
+	}
+	if len(text) > pasteMax {
+		v.note(fmt.Sprintf("Nothing was copied: the selection is longer than %d KB", pasteMax>>10))
+		return
+	}
+	b, _ := json.Marshal(map[string]any{"t": "copy", "text": text})
+	v.ws.Write(v.ctx, websocket.MessageText, b)
+}
+
+// nav is the viewer's back, forward, reload and address bar, which a view
+// of the page alone has none of.
+func (v *caster) nav(sid target.SessionID, in castIn) {
+	ctx, cancel := context.WithTimeout(v.ctx, 5*time.Second)
+	defer cancel()
+	switch in.Action {
+	case "reload":
+		v.cc.send(v.ctx, sid, "Page.reload", nil)
+	case "back", "forward":
+		var h struct {
+			Current int64 `json:"currentIndex"`
+			Entries []struct {
+				ID int64 `json:"id"`
+			} `json:"entries"`
+		}
+		if err := v.cc.call(ctx, sid, "Page.getNavigationHistory", nil, &h); err != nil {
+			return
+		}
+		i := h.Current - 1
+		if in.Action == "forward" {
+			i = h.Current + 1
+		}
+		if i >= 0 && i < int64(len(h.Entries)) {
+			v.cc.send(v.ctx, sid, "Page.navigateToHistoryEntry", map[string]any{"entryId": h.Entries[i].ID})
+		}
+	case "goto":
+		u, err := normalizeURL(in.URL)
+		if err != nil {
+			v.note("Not an address: " + err.Error())
+			return
+		}
+		v.cc.send(v.ctx, sid, "Page.navigate", map[string]any{"url": u})
+	}
+}
+
+// note tells the viewer something in words.
+func (v *caster) note(msg string) {
+	b, _ := json.Marshal(map[string]any{"t": "note", "msg": msg})
+	v.ws.Write(v.ctx, websocket.MessageText, b)
 }
 
 // paste types the viewer's clipboard into the tab it shows (paste.go) and
@@ -437,10 +629,10 @@ func (h *viewHandler) castPage(w http.ResponseWriter, sid string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	fmt.Fprintf(w, castPageHTML, nonce, sid, pasteJS)
+	fmt.Fprintf(w, castPageHTML, nonce, sid, pasteJS, keysViewJS)
 }
 
-// castPageHTML takes: the nonce, the session id, pasteJS.
+// castPageHTML takes: the nonce, the session id, pasteJS, keysViewJS.
 const castPageHTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -455,18 +647,20 @@ body { display:flex; flex-direction:column }
 #bar .tab { max-width:220px; padding:4px 10px; border:1px solid var(--line); border-radius:6px; background:none; color:var(--dim);
   font:inherit; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer }
 #bar .tab.cur { color:var(--fg); border-color:var(--accent) }
+#bar .ext { border-style:dashed; color:var(--fg) }
+#exts { display:flex; gap:6px }
 #status { margin-left:auto; color:var(--dim); white-space:nowrap; padding-left:8px }
 #stage { flex:1; min-height:0; display:flex; align-items:center; justify-content:center; outline:none }
 #screen { max-width:100%%; max-height:100%%; cursor:default; user-select:none; -webkit-user-drag:none }
 #stage:focus-visible #screen { box-shadow:0 0 0 2px var(--accent) }
 </style></head>
 <body>
-<div id="bar"><span id="tabs"></span><span id="status">connecting…</span></div>
+<div id="bar"><span id="tabs"></span><span id="exts"></span><span id="status">connecting…</span></div>
 <div id="stage" tabindex="0"><img id="screen" alt=""></div>
 <script nonce="%[1]s">
 (() => {
   const screen = document.getElementById('screen'), stage = document.getElementById('stage');
-  const status = document.getElementById('status'), tabsEl = document.getElementById('tabs');
+  const status = document.getElementById('status'), tabsEl = document.getElementById('tabs'), extsEl = document.getElementById('exts');
   const url = new URL('cast.ws', location.href); url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(url);
   let fw = 0, fh = 0;
@@ -481,6 +675,16 @@ body { display:flex; flex-direction:column }
         const b = document.createElement('button');
         b.className = 'tab' + (t.current ? ' cur' : ''); b.textContent = t.title || t.url || 'tab'; b.title = t.url;
         b.onclick = () => { send({t: 'tab', id: t.id}); stage.focus(); };
+        return b;
+      }));
+    }
+    else if (m.t === 'ext') {
+      // The toolbar this view cannot show: a button per extension, which
+      // opens its popup as a tab.
+      extsEl.replaceChildren(...m.list.map(x => {
+        const b = document.createElement('button');
+        b.className = 'tab ext'; b.textContent = x.name; b.title = 'Open ' + x.name + ' (its toolbar popup, as a tab)';
+        b.onclick = () => { send({t: 'ext', id: x.id}); stage.focus(); };
         return b;
       }));
     }
@@ -509,8 +713,11 @@ body { display:flex; flex-direction:column }
   stage.addEventListener('keyup', e => key('keyUp', e));
   // The paste shortcut sends the viewer's clipboard text instead (paste.go).
   const say = chromemcpPaste(t => t instanceof Node && stage.contains(t), text => { send({t: 'paste', text}); });
-  ws.addEventListener('message', e => { const m = JSON.parse(e.data); if (m.t === 'paste') say(m.msg); });
+  ws.addEventListener('message', e => { const m = JSON.parse(e.data); if (m.t === 'paste' || m.t === 'note') say(m.msg); });
+  // A security key the session's page asks for is answered here (keys.go).
+  chromemcpKeys(say);
 })();
 %[3]s
+%[4]s
 </script>
 </body></html>`

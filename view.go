@@ -122,6 +122,9 @@ func (h *viewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "cast.ws":
 		h.cast(w, r, sid)
 		return
+	case "keys.ws": // security keys, for either page (keys.go)
+		h.keys(w, r, sid)
+		return
 	case "paste": // the noVNC page's (paste.go)
 		h.paste(w, r, sid)
 		return

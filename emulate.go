@@ -231,6 +231,39 @@ type emulationSpec struct {
 	// reach — carries the profile's platform. Enables browser-level request
 	// interception.
 	CHHeaders map[string]string
+	// World, when set, names an isolated world that every page and frame
+	// gets beside its own: WorldScript runs there in each new document,
+	// where the page's scripts cannot reach, and Binding is a function only
+	// that world has. Calling it with a string arrives as OnBinding, on a
+	// goroutine of its own.
+	World       string
+	WorldScript string
+	Binding     string
+	OnBinding   func(*bindingCall)
+}
+
+// bindingCall is one call of the spec's binding.
+type bindingCall struct {
+	Session target.SessionID // the target it came from
+	Context int64            // the isolated world's execution context there
+	Payload string
+	conn    *cdpConn
+}
+
+// eval evaluates an expression in the world the call came from.
+func (b *bindingCall) eval(ctx context.Context, expr string) error {
+	var res struct {
+		ExceptionDetails *struct {
+			Text string `json:"text"`
+		} `json:"exceptionDetails"`
+	}
+	if err := b.conn.call(ctx, b.Session, "Runtime.evaluate", map[string]any{"expression": expr, "contextId": b.Context}, &res); err != nil {
+		return err
+	}
+	if res.ExceptionDetails != nil {
+		return errors.New(res.ExceptionDetails.Text)
+	}
+	return nil
 }
 
 // emulator applies an emulationSpec to every target of one Chrome.
@@ -365,6 +398,16 @@ func (e *emulator) handle(m *cdproto.Message) {
 			defer close(done)
 			e.apply(ev.SessionID, ev.TargetInfo, ev.WaitingForDebugger)
 		}()
+	case "Runtime.bindingCalled":
+		var ev struct {
+			Name    string `json:"name"`
+			Payload string `json:"payload"`
+			Context int64  `json:"executionContextId"`
+		}
+		if e.spec.OnBinding == nil || json.Unmarshal(m.Params, &ev) != nil || ev.Name != e.spec.Binding {
+			return
+		}
+		go e.spec.OnBinding(&bindingCall{Session: m.SessionID, Context: ev.Context, Payload: ev.Payload, conn: e.conn})
 	case "Fetch.requestPaused":
 		var ev struct {
 			RequestID string `json:"requestId"`
@@ -447,7 +490,7 @@ func (e *emulator) apply(sid target.SessionID, info *target.Info, paused bool) {
 	if !internalTarget(info) {
 		isPage := info.Type == "page"
 		isFrame := isPage || info.Type == "iframe"
-		if isFrame && e.spec.Script != "" {
+		if isFrame && (e.spec.Script != "" || e.spec.World != "") {
 			// Blink's page agent only hears about new documents — and so
 			// only runs the init script in them — once enabled.
 			send("page", "Page.enable", nil)
@@ -463,7 +506,16 @@ func (e *emulator) apply(sid target.SessionID, info *target.Info, paused bool) {
 		if isFrame && e.spec.Script != "" {
 			send("init script", "Page.addScriptToEvaluateOnNewDocument",
 				&page.AddScriptToEvaluateOnNewDocumentParams{Source: e.spec.Script, RunImmediately: true})
-		} else if !isFrame && e.spec.Script != "" && paused {
+		}
+		if isFrame && e.spec.World != "" {
+			// A binding's calls are only reported once Runtime is enabled;
+			// the binding goes in before the script that looks for it.
+			send("runtime", "Runtime.enable", nil)
+			send("binding", "Runtime.addBinding", map[string]any{"name": e.spec.Binding, "executionContextName": e.spec.World})
+			send("world script", "Page.addScriptToEvaluateOnNewDocument",
+				&page.AddScriptToEvaluateOnNewDocumentParams{Source: e.spec.WorldScript, WorldName: e.spec.World, RunImmediately: true})
+		}
+		if !isFrame && e.spec.Script != "" && paused {
 			// Workers have no new-document hook; a paused one evaluates
 			// before its own script runs.
 			send("init script", "Runtime.evaluate", map[string]any{"expression": e.spec.Script})

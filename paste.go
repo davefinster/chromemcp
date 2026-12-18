@@ -39,6 +39,10 @@ import (
 // one-time code or a paragraph. A file is file_upload_url's business.
 const pasteMax = 64 << 10
 
+// pasteAppHeader marks a paste posted by the view as an app, from its
+// host's origin (paste).
+const pasteAppHeader = "X-Chromemcp-View"
+
 // errPasteNoFocus is the noVNC view's refusal when no page has the focus.
 var errPasteNoFocus = errors.New("Nothing was pasted: no page has the keyboard focus (the address bar or a browser dialog may have it). Click into the field, then paste again.")
 
@@ -65,12 +69,23 @@ const focusProbe = `(() => {
 
 // probeFocus asks a page, attached as sid, where its focus is.
 func probeFocus(ctx context.Context, cc *cdpConn, sid target.SessionID, id target.ID) (*focusState, error) {
+	var f focusState
+	if err := evalIsolated(ctx, cc, sid, id, focusProbe, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// evalIsolated evaluates an expression in a page attached as sid, in a
+// world of its own -- where the page's scripts cannot redefine what it
+// calls -- and decodes its value into out.
+func evalIsolated(ctx context.Context, cc *cdpConn, sid target.SessionID, id target.ID, expr string, out any) error {
 	var world struct {
 		ID int64 `json:"executionContextId"`
 	}
 	// A page target's main frame shares its id.
-	if err := cc.call(ctx, sid, "Page.createIsolatedWorld", map[string]any{"frameId": id, "worldName": "chromemcp-paste"}, &world); err != nil {
-		return nil, err
+	if err := cc.call(ctx, sid, "Page.createIsolatedWorld", map[string]any{"frameId": id, "worldName": "chromemcp-view"}, &world); err != nil {
+		return err
 	}
 	var res struct {
 		Result struct {
@@ -80,17 +95,13 @@ func probeFocus(ctx context.Context, cc *cdpConn, sid target.SessionID, id targe
 			Text string `json:"text"`
 		} `json:"exceptionDetails"`
 	}
-	if err := cc.call(ctx, sid, "Runtime.evaluate", map[string]any{"expression": focusProbe, "contextId": world.ID, "returnByValue": true}, &res); err != nil {
-		return nil, err
+	if err := cc.call(ctx, sid, "Runtime.evaluate", map[string]any{"expression": expr, "contextId": world.ID, "returnByValue": true}, &res); err != nil {
+		return err
 	}
 	if res.Exception != nil {
-		return nil, errors.New(res.Exception.Text)
+		return errors.New(res.Exception.Text)
 	}
-	var f focusState
-	if err := json.Unmarshal(res.Result.Value, &f); err != nil {
-		return nil, err
-	}
-	return &f, nil
+	return json.Unmarshal(res.Result.Value, out)
 }
 
 // focusedPage finds the page whose document has the focus -- the front tab
@@ -149,14 +160,29 @@ func pasteInto(ctx context.Context, cc *cdpConn, sid target.SessionID, f *focusS
 func (h *viewHandler) paste(w http.ResponseWriter, r *http.Request, sid string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	// The view as an app (appview.go) is a page of its host's origin, not
+	// this one. Its post carries a header of its own, which a browser lets
+	// a page of another origin send only after asking here first -- so a
+	// form on some other site, which asks nothing, still cannot post.
+	if r.Header.Get("Origin") != "" {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Add("Vary", "Origin")
+	}
+	if r.Method == http.MethodOptions {
+		w.Header().Set("Access-Control-Allow-Methods", http.MethodPost)
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+pasteAppHeader)
+		w.Header().Set("Access-Control-Max-Age", "600")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "POST the text to paste", http.StatusMethodNotAllowed)
 		return
 	}
-	// Only the view page posts here. A page elsewhere could not know the
-	// token, but a browser that says where a request came from is believed.
-	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" {
+	// Only a view posts here. A page elsewhere could not know the token,
+	// but a browser that says where a request came from is believed.
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && r.Header.Get(pasteAppHeader) == "" {
 		http.Error(w, "Nothing was pasted: the request did not come from the live view", http.StatusForbidden)
 		return
 	}
@@ -209,10 +235,10 @@ func (h *viewHandler) vncPage(w http.ResponseWriter, r *http.Request) {
 	}
 	page := string(b)
 	if i := strings.LastIndex(page, "</body>"); i >= 0 {
-		page = page[:i] + "<script>\n" + pasteJS + `
-chromemcpPaste(t => t instanceof HTMLCanvasElement && !!t.closest('#noVNC_container'),
+		page = page[:i] + "<script>\n" + pasteJS + "\n" + keysViewJS + `
+chromemcpKeys(chromemcpPaste(t => t instanceof HTMLCanvasElement && !!t.closest('#noVNC_container'),
   text => fetch('paste', {method: 'POST', body: text, headers: {'Content-Type': 'text/plain; charset=utf-8'}})
-    .then(r => r.text(), e => 'Nothing was pasted: ' + e.message));
+    .then(r => r.text(), e => 'Nothing was pasted: ' + e.message)));
 </script>
 ` + page[i:]
 	} else {

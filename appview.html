@@ -1,0 +1,907 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Browser</title>
+<!--
+  chromemcp's live view as an MCP App (appview.go): one document, loaded by
+  the host into a sandboxed frame beside a tool call. It speaks the MCP Apps
+  protocol to the host itself (JSON-RPC over postMessage) and shows the
+  session over this server's own websockets. Nothing here is fetched from
+  anywhere but that server, and only noVNC's modules at that.
+-->
+<style>
+:root {
+  --f-bg: #ffffff; --f-bg2: #f5f4ed; --f-bg3: #faf9f5; --f-fg: #141413; --f-fg2: #3d3d3a; --f-fg3: #73726c;
+  --f-line: rgba(31,30,29,.15); --f-line2: rgba(31,30,29,.3); --f-inv: #141413; --f-invfg: #ffffff;
+  --f-ok: #437426; --f-warn: #805c1f; --f-bad: #a73d39; --f-info: #3266ad; --f-stage: #e9e8e1;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme=light]) {
+  --f-bg: #30302e; --f-bg2: #262624; --f-bg3: #141413; --f-fg: #faf9f5; --f-fg2: #c2c0b6; --f-fg3: #9c9a92;
+  --f-line: rgba(222,220,209,.15); --f-line2: rgba(222,220,209,.3); --f-inv: #faf9f5; --f-invfg: #141413;
+  --f-ok: #7ab948; --f-warn: #d1a041; --f-bad: #ee8884; --f-info: #80aadd; --f-stage: #141413;
+} }
+:root[data-theme=dark] {
+  --f-bg: #30302e; --f-bg2: #262624; --f-bg3: #141413; --f-fg: #faf9f5; --f-fg2: #c2c0b6; --f-fg3: #9c9a92;
+  --f-line: rgba(222,220,209,.15); --f-line2: rgba(222,220,209,.3); --f-inv: #faf9f5; --f-invfg: #141413;
+  --f-ok: #7ab948; --f-warn: #d1a041; --f-bad: #ee8884; --f-info: #80aadd; --f-stage: #141413;
+}
+:root {
+  --bg: var(--color-background-primary, var(--f-bg));
+  --bg2: var(--color-background-secondary, var(--f-bg2));
+  --fg: var(--color-text-primary, var(--f-fg));
+  --fg2: var(--color-text-secondary, var(--f-fg2));
+  --fg3: var(--color-text-tertiary, var(--f-fg3));
+  --line: var(--color-border-tertiary, var(--f-line));
+  --line2: var(--color-border-secondary, var(--f-line2));
+  --inv: var(--color-background-inverse, var(--f-inv));
+  --invfg: var(--color-text-inverse, var(--f-invfg));
+  --ok: var(--color-border-success, var(--f-ok));
+  --warn: var(--color-border-warning, var(--f-warn));
+  --bad: var(--color-border-danger, var(--f-bad));
+  --info: var(--color-border-info, var(--f-info));
+  --ring: var(--color-ring-info, var(--f-info));
+  --stage: var(--f-stage);
+  --r: var(--border-radius-md, 8px);
+  --rs: var(--border-radius-sm, 6px);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: transparent; }
+body {
+  color: var(--fg);
+  font: var(--font-weight-normal, 400) var(--font-text-sm-size, 14px)/var(--font-text-sm-line-height, 1.4) var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif);
+  -webkit-text-size-adjust: 100%;
+}
+#app {
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--bg); border: 1px solid var(--line2); border-radius: var(--r);
+}
+/* fill: the host has given the view a size, and it takes all of it. */
+html.fill, html.fill body { height: 100%; }
+html.fill #app { height: 100vh; height: 100dvh; }
+html.fill #stage { flex: 1 1 0; height: auto !important; min-height: 0; }
+html.full #app { border: 0; border-radius: 0; }
+
+/* ---- the bar ---- */
+#bar { display: flex; align-items: center; gap: 4px; min-height: 40px; padding: 4px 6px; border-bottom: 1px solid var(--line); background: var(--bg2); }
+#status { display: flex; align-items: center; gap: 6px; padding: 0 4px 0 2px; color: var(--fg2); white-space: nowrap; font-size: var(--font-text-xs-size, 12px); }
+#dot { width: 8px; height: 8px; border-radius: 50%; background: var(--fg3); flex: none; }
+[data-state=live] #dot { background: var(--ok); }
+[data-state=live][data-control="1"] #dot { background: var(--info); }
+[data-state=connecting] #dot, [data-state=waiting] #dot { background: var(--warn); animation: pulse 1.2s ease-in-out infinite; }
+[data-state=error] #dot, [data-state=ended] #dot { background: var(--bad); }
+@keyframes pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { #dot { animation: none !important; } }
+#where { flex: 1 1 0; min-width: 0; display: flex; }
+#url {
+  flex: 1 1 0; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--rs);
+  background: var(--bg); color: var(--fg); font: inherit; font-size: var(--font-text-xs-size, 12px); text-overflow: ellipsis;
+}
+#url[readonly] { background: transparent; border-color: transparent; color: var(--fg2); cursor: default; }
+#url:focus-visible, button:focus-visible, #stage:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+#stage:focus-visible { outline-offset: -2px; }
+button {
+  font: inherit; color: var(--fg); background: transparent; border: 1px solid transparent; border-radius: var(--rs);
+  height: 28px; padding: 0 8px; cursor: pointer; white-space: nowrap; flex: none; display: inline-flex; align-items: center; gap: 6px;
+}
+button:hover:not(:disabled) { background: var(--line); }
+button:disabled { opacity: .4; cursor: default; }
+button.icon { width: 28px; padding: 0; justify-content: center; }
+button.line { border-color: var(--line2); }
+button.main { background: var(--inv); color: var(--invfg); font-weight: var(--font-weight-medium, 500); }
+button.main:hover:not(:disabled) { background: var(--inv); opacity: .88; }
+button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.seg { display: inline-flex; border: 1px solid var(--line2); border-radius: var(--rs); overflow: hidden; flex: none; }
+.seg button { border: 0; border-radius: 0; height: 26px; font-size: var(--font-text-xs-size, 12px); }
+.seg button[aria-pressed=true] { background: var(--line2); }
+[hidden] { display: none !important; }
+
+/* ---- the tabs, for the view of the page alone ---- */
+#tabs { display: flex; gap: 4px; align-items: center; padding: 4px 6px; border-bottom: 1px solid var(--line); background: var(--bg2); overflow-x: auto; scrollbar-width: none; }
+#tabs::-webkit-scrollbar { display: none; }
+.tab { display: inline-flex; align-items: center; max-width: 200px; height: 26px; border: 1px solid var(--line); border-radius: var(--rs); flex: none; overflow: hidden; }
+.tab.cur { border-color: var(--line2); background: var(--bg); }
+.tab button { height: 24px; border: 0; border-radius: 0; font-size: var(--font-text-xs-size, 12px); }
+.tab .name { display: block; max-width: 170px; overflow: hidden; text-overflow: ellipsis; color: var(--fg2); padding: 0 8px; }
+.tab.cur .name { color: var(--fg); }
+.tab .x { width: 22px; padding: 0; justify-content: center; color: var(--fg3); }
+.tab .x svg { width: 12px; height: 12px; }
+#tabs .ext { height: 26px; font-size: var(--font-text-xs-size, 12px); border-style: dashed; margin-left: 4px; }
+
+/* ---- the screen ---- */
+#stage { position: relative; background: var(--stage); outline: none; overflow: hidden; height: 300px; }
+#screen { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; }
+#rfb { position: absolute; inset: 0; }
+[data-control="1"] #screen, [data-control="1"] #rfb { touch-action: none; }
+#hint {
+  position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); padding: 6px 12px; border-radius: 999px;
+  background: var(--inv); color: var(--invfg); font-size: var(--font-text-xs-size, 12px); pointer-events: none; opacity: 0; transition: opacity .15s; white-space: nowrap;
+}
+[data-state=live][data-control="0"] #stage:hover #hint, #hint.show { opacity: .92; }
+#veil {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+  padding: 16px; text-align: center; background: color-mix(in srgb, var(--bg) 88%, transparent); color: var(--fg2);
+}
+#veil p { margin: 0; max-width: 42ch; }
+[data-state=live] #veil { display: none; }
+#soft { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; font-size: 16px; }
+#clip { position: fixed; left: -10000px; top: 0; width: 1px; height: 1px; opacity: 0; }
+
+/* Narrow: words go, controls stay. */
+#app.narrow #statusText, #app.narrow .lbl { display: none; }
+#app.narrow #status { padding: 0 2px; }
+#app.narrow button.main, #app.narrow button.line { padding: 0 8px; }
+@media (pointer: coarse) { button { height: 36px; } button.icon { width: 36px; } #bar { min-height: 48px; } #url { height: 36px; font-size: 16px; } }
+</style>
+</head>
+<body>
+<div id="app" data-state="init" data-control="0" data-kind="">
+  <div id="bar">
+    <span id="status" role="status" aria-live="polite"><span id="dot"></span><span id="statusText">Starting…</span></span>
+    <button id="back" class="icon" title="Back" aria-label="Back" hidden><svg viewBox="0 0 16 16"><path d="M10 3 5 8l5 5"/></svg></button>
+    <button id="fwd" class="icon" title="Forward" aria-label="Forward" hidden><svg viewBox="0 0 16 16"><path d="m6 3 5 5-5 5"/></svg></button>
+    <button id="reload" class="icon" title="Reload" aria-label="Reload" hidden><svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 3v3h-3"/></svg></button>
+    <form id="where" autocomplete="off"><input id="url" readonly spellcheck="false" autocapitalize="off" autocorrect="off" inputmode="url" aria-label="Address" value=""></form>
+    <span id="kinds" class="seg" role="group" aria-label="What to show" hidden>
+      <button id="kRfb" type="button" aria-pressed="false" title="The whole browser window: its tabs, address bar and dialogs">Window</button>
+      <button id="kCast" type="button" aria-pressed="false" title="The page alone">Page</button>
+    </span>
+    <button id="kbd" class="icon" title="Keyboard" aria-label="Keyboard" hidden><svg viewBox="0 0 16 16"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4.2 7h.01M6.7 7h.01M9.2 7h.01M11.7 7h.01M5 9.5h6"/></svg></button>
+    <button id="done" class="line" title="Release the browser and tell Claude you have finished" hidden><span>Done</span></button>
+    <button id="ctl" class="main" disabled><span id="ctlText">Take control</span></button>
+    <button id="pop" class="icon" title="Open in a tab of its own" aria-label="Open in a tab of its own"><svg viewBox="0 0 16 16"><path d="M9 3h4v4M13 3 7.5 8.5M11 9.5V13H3V5h3.5"/></svg></button>
+    <button id="big" class="icon" title="Expand" aria-label="Expand" hidden><svg viewBox="0 0 16 16"><path id="bigPath" d="M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9"/></svg></button>
+  </div>
+  <div id="tabs" hidden></div>
+  <div id="stage" tabindex="0" aria-label="The session's browser">
+    <canvas id="screen" width="1280" height="800"></canvas>
+    <div id="rfb" hidden></div>
+    <div id="hint">Click to take control</div>
+    <div id="veil"><p id="msg">Starting…</p><button id="act" class="main" hidden></button></div>
+  </div>
+</div>
+<input id="soft" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-hidden="true" tabindex="-1">
+<textarea id="clip" aria-hidden="true" tabindex="-1"></textarea>
+<script>
+/*PASTE_JS*/
+</script>
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const root = document.documentElement, app = $('app'), stage = $('stage'), screen = $('screen'), rfbEl = $('rfb');
+const urlEl = $('url'), tabsEl = $('tabs'), msgEl = $('msg'), actEl = $('act'), statusText = $('statusText'), hintEl = $('hint');
+const META = 'chromemcp/view';
+const mac = /mac|iphone|ipad|ipod/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '');
+
+// ---------------------------------------------------------------------
+// The host: JSON-RPC 2.0 over postMessage with the frame's parent, which
+// is all the MCP Apps transport is.
+// ---------------------------------------------------------------------
+const host = (() => {
+  const waiting = new Map(), handlers = {};
+  let next = 1;
+  const post = m => window.parent.postMessage(m, '*');
+  window.addEventListener('message', e => {
+    if (e.source !== window.parent) return;
+    const m = e.data;
+    if (!m || m.jsonrpc !== '2.0') return;
+    if (typeof m.method === 'string') {
+      const h = handlers[m.method];
+      if (m.id === undefined || m.id === null) { // a notification
+        if (h) try { h(m.params || {}); } catch (err) { console.error(err); }
+        return;
+      }
+      Promise.resolve()
+        .then(() => { if (!h) throw Object.assign(new Error('Method not found: ' + m.method), {code: -32601}); return h(m.params || {}); })
+        .then(result => post({jsonrpc: '2.0', id: m.id, result: result || {}}),
+              err => post({jsonrpc: '2.0', id: m.id, error: {code: (err && err.code) || -32603, message: String((err && err.message) || err)}}));
+      return;
+    }
+    const w = waiting.get(m.id);
+    if (!w) return;
+    waiting.delete(m.id); clearTimeout(w.timer);
+    if (m.error) w.reject(Object.assign(new Error(m.error.message || 'the host refused'), {code: m.error.code}));
+    else w.resolve(m.result || {});
+  });
+  return {
+    embedded: window.parent !== window,
+    on(method, fn) { handlers[method] = fn; },
+    notify(method, params) { post(params === undefined ? {jsonrpc: '2.0', method} : {jsonrpc: '2.0', method, params}); },
+    request(method, params, ms = 30000) {
+      return new Promise((resolve, reject) => {
+        const id = next++;
+        const timer = setTimeout(() => { waiting.delete(id); reject(new Error('the host did not answer')); }, ms);
+        waiting.set(id, {resolve, reject, timer});
+        post({jsonrpc: '2.0', id, method, params});
+      });
+    },
+  };
+})();
+
+// ---------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------
+let ctx = {}, caps = {}, greeted = false; // the host's context and capabilities, once it has answered
+let sessionId = '', ticket = null;
+let state = 'init';             // init waiting connecting live paused parked ended superseded error
+let kind = '', wantKind = '';   // cast (the page) or rfb (the whole display)
+let control = false, usedControl = false, controlSince = 0;
+let ws = null, rfb = null, epoch = 0, retries = 0, liveSince = 0;
+let fw = 1280, fh = 800;        // the remote screen, in its own pixels
+let tabs = [], exts = [], pendingPaste = null;
+let lastActivity = Date.now(), autoPaused = false;
+const instance = Math.random().toString(36).slice(2);
+let myKey = 0, maxSeen = 0, chan = null, superseded = false;
+
+const say = chromemcpPaste(t => control && state === 'live' && t instanceof Node && stage.contains(t), deliverPaste);
+
+function setState(s, msg, action) {
+  state = s;
+  app.dataset.state = s;
+  const words = {init: 'Starting…', waiting: 'Starting…', connecting: 'Connecting…', live: control ? 'You are in control' : 'Live',
+    paused: 'Paused', parked: 'Parked', ended: 'Ended', superseded: 'Shown elsewhere', error: 'Disconnected'}[s];
+  statusText.textContent = words;
+  $('dot').title = words;
+  msgEl.textContent = msg || words;
+  actEl.hidden = !action;
+  if (action) { actEl.textContent = action.label; actEl.onclick = action.run; }
+  paint();
+}
+
+// paint shows the controls that mean something now.
+function paint() {
+  const live = state === 'live', page = kind === 'cast';
+  app.dataset.control = control ? '1' : '0';
+  app.dataset.kind = kind;
+  for (const id of ['back', 'fwd', 'reload']) { $(id).hidden = !(live && page && control); }
+  urlEl.readOnly = !(live && page && control);
+  const cur = tabs.find(t => t.current);
+  if (document.activeElement !== urlEl) {
+    urlEl.value = live && page ? ((cur && cur.url) || '') : live ? 'The whole browser window' + (ticket && ticket.label ? ' · ' + ticket.label : '') : '';
+  }
+  urlEl.title = (cur && cur.title) || '';
+  const both = !!ticket && (ticket.kinds || []).includes('rfb') && (ticket.kinds || []).includes('cast');
+  $('kinds').hidden = !(both && (live || state === 'connecting'));
+  $('kRfb').setAttribute('aria-pressed', String(kind === 'rfb'));
+  $('kCast').setAttribute('aria-pressed', String(kind === 'cast'));
+  $('ctl').disabled = !live;
+  $('ctlText').textContent = control ? 'Release' : 'Take control';
+  $('ctl').className = control ? 'line' : 'main';
+  $('ctl').title = control ? 'Stop sending your mouse and keyboard to the browser' : 'Use the browser yourself: your mouse and keyboard go to it';
+  $('done').hidden = !(live && usedControl && caps.message);
+  $('kbd').hidden = !(live && control && coarse());
+  $('pop').hidden = !ticket;
+  const modes = ctx.availableDisplayModes || [], full = ctx.displayMode === 'fullscreen';
+  $('big').hidden = !(full ? modes.includes('inline') : modes.includes('fullscreen'));
+  $('big').title = full ? 'Back to the conversation' : 'Expand';
+  $('big').setAttribute('aria-label', $('big').title);
+  $('bigPath').setAttribute('d', full ? 'M13.5 6.5h-4v-4M2.5 9.5h4v4M9.5 6.5 14 2M6.5 9.5 2 14' : 'M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9');
+  hintEl.textContent = coarse() ? 'Tap to take control' : 'Click to take control';
+  renderTabs();
+}
+const coarse = () => !!(ctx.deviceCapabilities && ctx.deviceCapabilities.touch) || (window.matchMedia && matchMedia('(pointer: coarse)').matches);
+
+function renderTabs() {
+  const show = state === 'live' && kind === 'cast' && (tabs.length > 1 || (control && (ctx.displayMode === 'fullscreen' || exts.length > 0)));
+  if (tabsEl.hidden === show) { tabsEl.hidden = !show; layout(); }
+  if (!show) return;
+  const svg = d => '<svg viewBox="0 0 16 16"><path d="' + d + '"/></svg>';
+  tabsEl.replaceChildren(...tabs.map(t => {
+    const box = document.createElement('span'); box.className = 'tab' + (t.current ? ' cur' : '');
+    const b = document.createElement('button'); b.type = 'button'; b.title = t.url;
+    const n = document.createElement('span'); n.className = 'name'; n.textContent = t.title || t.url || 'New tab';
+    b.append(n); b.style.padding = '0';
+    b.onclick = () => { send({t: 'tab', id: t.id}); focusStage(); };
+    box.append(b);
+    if (control && tabs.length > 1) {
+      const x = document.createElement('button'); x.type = 'button'; x.className = 'x'; x.title = 'Close tab'; x.setAttribute('aria-label', 'Close tab');
+      x.innerHTML = svg('m4 4 8 8M12 4l-8 8');
+      x.onclick = () => send({t: 'closetab', id: t.id});
+      box.append(x);
+    }
+    return box;
+  }));
+  if (control) {
+    const p = document.createElement('button'); p.type = 'button'; p.id = 'newtab'; p.className = 'icon'; p.title = 'New tab'; p.setAttribute('aria-label', 'New tab');
+    p.innerHTML = svg('M8 3v10M3 8h10');
+    p.onclick = () => send({t: 'newtab'});
+    tabsEl.append(p);
+    // The toolbar a view of the page alone cannot show: a button for each
+    // extension, which opens its popup as a tab.
+    for (const x of exts) {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'line ext';
+      b.textContent = x.name || 'Extension'; b.title = 'Open ' + (x.name || 'the extension') + ' (its toolbar popup, as a tab)';
+      b.onclick = () => { send({t: 'ext', id: x.id}); focusStage(); };
+      tabsEl.append(b);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------
+// Size and theme
+// ---------------------------------------------------------------------
+let sizeRaf = 0, lastW = 0, lastH = 0;
+function layout() {
+  const full = ctx.displayMode === 'fullscreen', fill = sized();
+  root.classList.toggle('full', full);
+  root.classList.toggle('fill', fill);
+  const ins = (full && ctx.safeAreaInsets) || {};
+  app.style.padding = ['top', 'right', 'bottom', 'left'].map(k => (ins[k] || 0) + 'px').join(' ');
+  // The width the frame has, not the width left beside a scrollbar: a
+  // frame not yet grown to the view's height has one, and a height worked
+  // out beside it would be too short once it has gone.
+  const w = Math.max(window.innerWidth - (app.offsetWidth - app.clientWidth), 1);
+  app.classList.toggle('narrow', w < 560);
+  if (!fill) {
+    // The screen at the width there is, as tall as its shape asks, within
+    // what the host allows a view in the conversation.
+    const bars = app.offsetHeight - stage.offsetHeight;
+    const dims = ctx.containerDimensions || {};
+    const most = Math.min(dims.maxHeight ? dims.maxHeight - bars : Infinity, 680);
+    stage.style.height = Math.round(Math.max(Math.min(w * fh / fw, most), 160)) + 'px';
+  } else {
+    stage.style.height = '';
+  }
+  if (sizeRaf) return;
+  sizeRaf = requestAnimationFrame(() => {
+    sizeRaf = 0;
+    if (sized()) return; // the host's to decide there
+    const h = Math.ceil(app.getBoundingClientRect().height), ww = Math.ceil(window.innerWidth);
+    if (h === lastH && ww === lastW) return;
+    lastH = h; lastW = ww;
+    host.notify('ui/notifications/size-changed', {width: ww, height: h});
+  });
+}
+// sized: the host has set the view's height, full screen or not, and is not
+// waiting to be told one.
+function sized() { return ctx.displayMode === 'fullscreen' || typeof (ctx.containerDimensions || {}).height === 'number'; }
+window.addEventListener('resize', layout);
+if (window.ResizeObserver) new ResizeObserver(layout).observe(app);
+
+function applyContext(c) {
+  const mode = ctx.displayMode;
+  Object.assign(ctx, c);
+  const moved = ctx.displayMode !== mode;
+  // A height from the mode before says nothing of this one.
+  if (moved && !c.containerDimensions && ctx.containerDimensions) {
+    const {height, ...rest} = ctx.containerDimensions;
+    ctx.containerDimensions = rest;
+  }
+  if (c.theme === 'dark' || c.theme === 'light') { root.dataset.theme = c.theme; root.style.colorScheme = c.theme; }
+  const st = c.styles || {};
+  for (const [k, v] of Object.entries(st.variables || {})) if (typeof v === 'string' && k.startsWith('--')) root.style.setProperty(k, v);
+  if (st.css && st.css.fonts && !$('hostFonts')) {
+    const s = document.createElement('style'); s.id = 'hostFonts'; s.textContent = st.css.fonts; document.head.append(s);
+  }
+  // Back in the conversation the host wants the view's height again, the
+  // same as before or not. Not otherwise: a host that reports each change
+  // of its frame would be answered each time, for ever.
+  if (moved) lastW = lastH = 0;
+  paint(); layout();
+}
+
+// ---------------------------------------------------------------------
+// Tickets
+// ---------------------------------------------------------------------
+const textOf = r => ((r && r.content) || []).filter(b => b && b.type === 'text').map(b => b.text).join('\n');
+const fresh = t => !!t && !!t.base && (!t.expires || Date.now() < t.expires - 10000);
+
+// From a result's words, for a host that passes a view nothing else: the
+// link session_view gives is the base of everything.
+function ticketFromText(s) {
+  const m = /(https?:\/\/[^\s"']+\/view\/[0-9a-f]{16,})\/(cast|vnc\.html)[^\s"']*/.exec(s || '');
+  if (!m) return null;
+  const id = /\bs-[0-9a-f]{6,}\b/.exec(s);
+  const until = /valid until (\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d))/.exec(s);
+  const display = m[2] !== 'cast';
+  return {session: id ? id[0] : '', state: 'running', base: m[1], expires: (until && Date.parse(until[1])) || 0, issued: 0, kinds: display ? ['rfb', 'cast'] : ['cast'],
+    assets: new URL(m[1]).origin + '/app/novnc', link: m[0], mode: '', width: 0, height: 0};
+}
+
+function useTicket(t) {
+  ticket = t;
+  if (t.session) sessionId = t.session;
+  if (t.width && t.height && state !== 'live') { fw = t.width; fh = t.height; }
+  paint(); layout();
+}
+
+async function refresh(resume) {
+  if (!sessionId) throw new Error('This view does not know which session it shows.');
+  if (greeted && !caps.serverTools) throw new Error('this host passes no tool calls on');
+  const r = await host.request('tools/call', {name: 'view_ticket', arguments: {session_id: sessionId, resume: !!resume}}, resume ? 120000 : 30000);
+  if (r.isError) throw Object.assign(new Error(textOf(r) || 'the server refused'), {gone: /no session/i.test(textOf(r))});
+  const t = (r._meta && r._meta[META]) || r.structuredContent;
+  if (!t || !t.base) throw new Error('the server sent nothing to connect with');
+  useTicket(t);
+}
+
+// ---------------------------------------------------------------------
+// Connecting
+// ---------------------------------------------------------------------
+function teardown() {
+  if (ws) { const w = ws; ws = null; w.onclose = w.onerror = w.onmessage = null; try { w.close(); } catch (_) {} }
+  if (rfb) { const r = rfb; rfb = null; try { r.disconnect(); } catch (_) {} }
+  rfbEl.replaceChildren();
+  if (pendingPaste) { pendingPaste('Nothing was pasted: the view disconnected'); pendingPaste = null; }
+  tabs = []; exts = [];
+}
+
+async function start(o = {}) {
+  if (superseded && !o.claim) return;
+  const my = ++epoch;
+  teardown();
+  autoPaused = false; liveSince = 0;
+  setState('connecting');
+  if (o.refresh || o.resume || !fresh(ticket)) {
+    try { await refresh(o.resume); }
+    catch (err) {
+      if (my !== epoch) return;
+      if (err.gone) return setState('ended', 'This browser session has ended.');
+      // No way to ask (a host that passes no tool calls on): what was
+      // given may still open, if its time is not up.
+      if (!fresh(ticket) || o.resume) {
+        return setState('error', o.resume ? 'The browser could not be started again: ' + err.message : 'This view has expired. Ask for the browser to be shown again.',
+          o.resume ? {label: 'Try again', run: () => start({resume: true})} : null);
+      }
+    }
+  }
+  if (my !== epoch) return;
+  if (ticket.state === 'parked') {
+    return setState('parked', 'This browser is parked: closed to save resources, with its tabs and logins kept.',
+      {label: 'Start it again', run: () => start({resume: true})});
+  }
+  const kinds = ticket.kinds && ticket.kinds.length ? ticket.kinds : ['cast'];
+  kind = kinds.includes(wantKind) ? wantKind : kinds[0];
+  lastActivity = Date.now();
+  paint();
+  if (kind === 'rfb') connectRFB(my); else connectCast(my);
+}
+
+// dropped is a connection that ended by itself.
+function dropped(my, why) {
+  if (my !== epoch) return;
+  teardown();
+  // One that had been up a while starts the count again; one that never
+  // came up does not, or a server that is gone would be tried for ever.
+  if (liveSince && Date.now() - liveSince > 10000) retries = 0;
+  liveSince = 0;
+  if (++retries > 3) {
+    return setState('error', 'The view lost its connection' + (why ? ': ' + why : '.'), {label: 'Reconnect', run: () => { retries = 0; start({refresh: true}); }});
+  }
+  setState('connecting', 'Reconnecting…');
+  setTimeout(() => { if (my === epoch) start({refresh: true}); }, [300, 2000, 5000][retries - 1]);
+}
+
+function live(my) {
+  if (my !== epoch) return;
+  liveSince = Date.now();
+  setState('live');
+  if (control) focusStage();
+}
+
+const wsURL = p => ticket.base.replace(/^http/, 'ws') + p;
+const send = m => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+
+// ---- the page alone: a screencast, and input sent back ----
+let frameNo = 0, drawn = 0;
+const g = screen.getContext('2d');
+function connectCast(my) {
+  screen.hidden = false; rfbEl.hidden = true;
+  let w;
+  try { w = ws = new WebSocket(wsURL('/cast.ws')); }
+  catch (err) { return dropped(my, err.message); }
+  w.onerror = () => {};
+  w.onclose = e => { if (ws === w) ws = null; dropped(my, e.reason); };
+  w.onmessage = e => {
+    let m; try { m = JSON.parse(e.data); } catch (_) { return; }
+    if (m.t === 'frame') { lastActivity = Date.now(); draw(m, my); }
+    else if (m.t === 'tabs') { tabs = m.tabs || []; paint(); }
+    else if (m.t === 'ext') { exts = (Array.isArray(m.list) ? m.list : []).filter(x => x && x.id); paint(); }
+    else if (m.t === 'paste') { if (pendingPaste) { pendingPaste(m.msg); pendingPaste = null; } else say(m.msg); }
+    else if (m.t === 'copy') { toClipboard(m.text); }
+    else if (m.t === 'note') { say(m.msg); }
+  };
+}
+async function draw(m, my) {
+  const n = ++frameNo;
+  const bin = atob(m.data), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  let bmp;
+  try { bmp = await createImageBitmap(new Blob([bytes], {type: 'image/jpeg'})); } catch (_) { return; }
+  if (my !== epoch || n < drawn) { bmp.close && bmp.close(); return; }
+  drawn = n;
+  if (screen.width !== bmp.width || screen.height !== bmp.height) { screen.width = bmp.width; screen.height = bmp.height; }
+  g.drawImage(bmp, 0, 0);
+  bmp.close && bmp.close();
+  const w = m.w || bmp.width, h = m.h || bmp.height;
+  if (w !== fw || h !== fh) { fw = w; fh = h; layout(); }
+  if (state !== 'live') live(my);
+}
+
+// ---- the whole display: noVNC's client, imported from the server ----
+async function connectRFB(my) {
+  let RFB;
+  try { RFB = (await import(ticket.assets + '/core/rfb.js')).default; }
+  catch (err) {
+    if (my !== epoch) return;
+    // The host would not load it, or the server has none: the page it is.
+    console.warn('chromemcp: no window view here', err);
+    ticket.kinds = ['cast']; wantKind = kind = 'cast';
+    say('The whole-window view is not available here; showing the page.');
+    paint();
+    return connectCast(my);
+  }
+  if (my !== epoch) return;
+  screen.hidden = true; rfbEl.hidden = false;
+  let r;
+  try { r = rfb = new RFB(rfbEl, wsURL('/ws'), {wsProtocols: ['binary'], shared: true}); }
+  catch (err) { return dropped(my, err.message); }
+  r.scaleViewport = true; r.resizeSession = false; r.focusOnClick = true; r.viewOnly = !control;
+  r.background = 'transparent';
+  r.addEventListener('connect', () => {
+    if (rfb !== r) return;
+    live(my); measureRFB();
+    // Each update of the display counts as something happening.
+    const d = r._display;
+    if (d && typeof d.flip === 'function') { const flip = d.flip.bind(d); d.flip = (...a) => { lastActivity = Date.now(); return flip(...a); }; }
+  });
+  r.addEventListener('disconnect', () => { if (rfb === r) { rfb = null; dropped(my, ''); } });
+  r.addEventListener('securityfailure', e => { if (rfb === r) dropped(my, (e.detail && e.detail.reason) || 'refused'); });
+  r.addEventListener('clipboard', e => { if (control && Date.now() - copyKeyAt < 3000 && e.detail && e.detail.text) toClipboard(e.detail.text); });
+}
+function measureRFB() {
+  const c = rfb && rfbEl.querySelector('canvas');
+  if (c && c.width && c.height && (c.width !== fw || c.height !== fh)) { fw = c.width; fh = c.height; layout(); }
+}
+setInterval(measureRFB, 1000);
+
+// ---------------------------------------------------------------------
+// Control: whose mouse and keyboard the browser hears
+// ---------------------------------------------------------------------
+function focusStage() {
+  if (kind === 'rfb' && rfb) { try { rfb.focus({preventScroll: true}); } catch (_) {} }
+  else stage.focus({preventScroll: true});
+}
+function setControl(on, quiet) {
+  if (control === on) return;
+  control = on;
+  if (rfb) rfb.viewOnly = !on;
+  if (on) {
+    usedControl = true; controlSince = Date.now(); focusStage();
+    tellModel('The user has taken control of browser session ' + sessionId + ' through the live view in the conversation, and may be changing its page. ' +
+      'Leave that session alone until they release it.');
+  } else {
+    try { $('soft').blur(); } catch (_) {}
+    if (!quiet) tellModel('The user controlled browser session ' + sessionId + ' through the live view in the conversation from ' + clock(controlSince) + ' to ' +
+      clock(Date.now()) + ' and has released it. They may have signed in, navigated or typed: read the page again (browser_snapshot or browser_read) before acting on what you saw earlier.');
+  }
+  setState(state, msgEl.textContent);
+}
+const clock = t => new Date(t).toISOString().slice(11, 19) + ' UTC';
+function tellModel(text) {
+  if (!caps.updateModelContext || superseded) return;
+  host.request('ui/update-model-context', {content: [{type: 'text', text}]}).catch(() => {});
+}
+$('ctl').onclick = () => setControl(!control);
+$('done').onclick = async () => {
+  setControl(false, true);
+  tellModel('The user controlled browser session ' + sessionId + ' through the live view in the conversation and finished at ' + clock(Date.now()) +
+    '. Read the page again (browser_snapshot or browser_read) before acting.');
+  try {
+    const r = await host.request('ui/message', {role: 'user', content: [{type: 'text', text: "I've finished in the browser (session " + sessionId + '). Carry on.'}]}, 60000);
+    if (r && r.isError) say('That did not reach the conversation: say so there instead.');
+  } catch (_) { /* it may still have arrived */ }
+};
+
+// ---- mouse, touch and wheel, for the page alone ----
+const mods = e => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+// A Mac's Command is the Control of a browser that is not on one.
+const remoteMac = () => !!ticket && ticket.device === 'mac';
+const rmods = e => { let m = mods(e); if (mac && !remoteMac() && (m & 4)) m = (m & ~4) | 2; return m; };
+// Where on the remote page a point of the view is: the picture is fitted
+// inside its element, centred.
+function at(e) {
+  const r = screen.getBoundingClientRect(), s = Math.min(r.width / fw, r.height / fh) || 1;
+  const x = (e.clientX - r.left - (r.width - fw * s) / 2) / s, y = (e.clientY - r.top - (r.height - fh * s) / 2) / s;
+  return {x: Math.max(0, Math.min(fw - 1, x)), y: Math.max(0, Math.min(fh - 1, y)), s};
+}
+const btn = b => ['left', 'middle', 'right', 'back', 'forward'][b] || 'none';
+let clicks = {t: 0, x: 0, y: 0, b: -1, n: 0};
+function mouse(type, e, button, count) {
+  const p = at(e);
+  const b = button || btn(e.button);
+  const held = e.buttons || (type === 'mousePressed' ? ({left: 1, right: 2, middle: 4}[b] || 0) : 0);
+  send({t: 'mouse', type, x: p.x, y: p.y, button: b, buttons: held, clickCount: count || 1, modifiers: rmods(e)});
+}
+const usable = () => state === 'live' && kind === 'cast';
+let touch = null, moveEvent = null;
+screen.addEventListener('pointerdown', e => {
+  if (!usable()) return;
+  lastActivity = Date.now();
+  if (!control) { setControl(true); e.preventDefault(); return; }
+  focusStage();
+  if (e.pointerType === 'touch') {
+    touch = {id: e.pointerId, x: e.clientX, y: e.clientY, moved: false, held: false, e,
+      timer: setTimeout(() => { if (touch && !touch.moved) { touch.held = true; mouse('mousePressed', touch.e, 'right'); mouse('mouseReleased', touch.e, 'right'); } }, 550)};
+    return;
+  }
+  e.preventDefault();
+  try { screen.setPointerCapture(e.pointerId); } catch (_) {}
+  const now = Date.now();
+  clicks = (now - clicks.t < 450 && Math.abs(e.clientX - clicks.x) < 6 && Math.abs(e.clientY - clicks.y) < 6 && clicks.b === e.button)
+    ? {t: now, x: e.clientX, y: e.clientY, b: e.button, n: clicks.n + 1} : {t: now, x: e.clientX, y: e.clientY, b: e.button, n: 1};
+  mouse('mousePressed', e, null, clicks.n);
+});
+screen.addEventListener('pointermove', e => {
+  if (!usable() || !control) return;
+  if (touch && e.pointerId === touch.id) {
+    const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
+    if (!touch.moved && Math.hypot(dx, dy) < 8) return;
+    touch.moved = true; clearTimeout(touch.timer);
+    const p = at(e);
+    send({t: 'wheel', x: p.x, y: p.y, dx: -dx / p.s, dy: -dy / p.s, modifiers: 0});
+    touch.x = e.clientX; touch.y = e.clientY;
+    return;
+  }
+  if (e.pointerType === 'touch') return;
+  if (!moveEvent) requestAnimationFrame(() => { if (moveEvent && usable() && control) mouse('mouseMoved', moveEvent); moveEvent = null; });
+  moveEvent = e;
+});
+const pointerEnd = e => {
+  if (touch && e.pointerId === touch.id) {
+    const t = touch; touch = null; clearTimeout(t.timer);
+    if (usable() && control && !t.moved && !t.held && e.type === 'pointerup') { mouse('mouseMoved', e, 'none'); mouse('mousePressed', e, 'left'); mouse('mouseReleased', e, 'left'); }
+    return;
+  }
+  if (!usable() || !control || e.pointerType === 'touch') return;
+  e.preventDefault();
+  if (e.type === 'pointerup') mouse('mouseReleased', e, null, clicks.n);
+};
+screen.addEventListener('pointerup', pointerEnd);
+screen.addEventListener('pointercancel', pointerEnd);
+screen.addEventListener('contextmenu', e => { if (usable() && control) e.preventDefault(); });
+screen.addEventListener('dragstart', e => e.preventDefault());
+stage.addEventListener('wheel', e => {
+  if (!usable() || !control) return; // the conversation's to scroll
+  e.preventDefault();
+  lastActivity = Date.now();
+  const p = at(e), k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? fh : 1;
+  send({t: 'wheel', x: p.x, y: p.y, dx: e.deltaX * k, dy: e.deltaY * k, modifiers: rmods(e)});
+}, {passive: false});
+// Taking control of the whole display is a click on it too; noVNC hears
+// nothing while the view only watches.
+rfbEl.addEventListener('pointerdown', e => { lastActivity = Date.now(); if (state === 'live' && !control) { setControl(true); e.preventDefault(); e.stopPropagation(); } }, true);
+
+// ---- keys, for the page alone (noVNC reads its own) ----
+let copyKeyAt = 0;
+window.addEventListener('keydown', e => {
+  const k = (e.key || '').toLowerCase();
+  if ((k === 'c' || k === 'x') && (e.metaKey || e.ctrlKey) && !e.altKey && control && stage.contains(e.target)) copyKeyAt = Date.now();
+}, true);
+function key(type, e) {
+  if (!usable() || !control) return;
+  e.preventDefault();
+  lastActivity = Date.now();
+  const swap = mac && !remoteMac();
+  let k = e.key, code = e.code, vk = e.keyCode, text = '';
+  if (swap && k === 'Meta') { k = 'Control'; code = (code || 'MetaLeft').replace('Meta', 'Control'); vk = 17; }
+  const m = rmods(e);
+  if (type === 'keyDown' && !(m & 2) && !(m & 4)) text = k.length === 1 ? k : (k === 'Enter' ? '\r' : '');
+  // What the page has selected comes back for this machine's clipboard,
+  // read before a cut takes it away.
+  const lk = (e.key || '').toLowerCase();
+  if (type === 'keyDown' && (mac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey && (lk === 'c' || lk === 'x')) send({t: 'copy'});
+  send({t: 'key', type, key: k, code, keyCode: vk, text, modifiers: m});
+}
+stage.addEventListener('keydown', e => key('keyDown', e));
+stage.addEventListener('keyup', e => key('keyUp', e));
+
+// ---- a keyboard with no keys: a phone's ----
+const soft = $('soft');
+const tap = (k, code, vk, text) => {
+  if (kind === 'rfb') { if (rfb) rfb.sendKey(vk === 8 ? 0xFF08 : 0xFF0D, code); return; }
+  send({t: 'key', type: 'keyDown', key: k, code, keyCode: vk, text, modifiers: 0}); send({t: 'key', type: 'keyUp', key: k, code, keyCode: vk, text: '', modifiers: 0});
+};
+const typeText = text => {
+  if (!text) return;
+  if (kind === 'rfb') { postPaste(text).then(m => { if (!/^Pasted/.test(m)) say(m); }); return; }
+  send({t: 'text', text});
+};
+$('kbd').onclick = () => { soft.value = ''; soft.focus({preventScroll: true}); };
+soft.addEventListener('beforeinput', e => {
+  if (!control || state !== 'live') return;
+  lastActivity = Date.now();
+  const t = e.inputType;
+  if (t === 'insertCompositionText') return; // compositionend has the result
+  e.preventDefault();
+  if (t === 'insertLineBreak' || t === 'insertParagraph') tap('Enter', 'Enter', 13, '\r');
+  else if (t === 'deleteContentBackward') tap('Backspace', 'Backspace', 8, '');
+  else if (t.startsWith('insert') && e.data) typeText(e.data);
+});
+soft.addEventListener('compositionend', e => { typeText(e.data); soft.value = ''; });
+soft.addEventListener('keydown', e => {
+  if (!control || e.isComposing || e.keyCode === 229) return;
+  if (e.key === 'Enter') { e.preventDefault(); tap('Enter', 'Enter', 13, '\r'); }
+  else if (e.key === 'Backspace') { e.preventDefault(); tap('Backspace', 'Backspace', 8, ''); }
+});
+
+// ---- the clipboard, both ways ----
+function postPaste(text) {
+  return fetch(ticket.base + '/paste', {method: 'POST', body: text, headers: {'Content-Type': 'text/plain; charset=utf-8', 'X-Chromemcp-View': 'app'}})
+    .then(r => r.text(), err => 'Nothing was pasted: ' + err.message);
+}
+function deliverPaste(text) {
+  lastActivity = Date.now();
+  if (kind === 'rfb') return postPaste(text);
+  if (!ws || ws.readyState !== 1) return Promise.resolve('Nothing was pasted: the view is not connected');
+  return new Promise(resolve => {
+    if (pendingPaste) pendingPaste('');
+    pendingPaste = resolve;
+    send({t: 'paste', text});
+    setTimeout(() => { if (pendingPaste === resolve) { pendingPaste = null; resolve(''); } }, 12000);
+  });
+}
+async function toClipboard(text) {
+  if (!text) return;
+  try { await navigator.clipboard.writeText(text); say('Copied to your clipboard'); return; } catch (_) {}
+  // The older way, where the frame has not been given the clipboard.
+  const back = document.activeElement, c = $('clip');
+  c.value = text; c.focus({preventScroll: true}); c.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (_) {}
+  c.value = '';
+  if (back && back.focus) back.focus({preventScroll: true});
+  say(ok ? 'Copied to your clipboard' : 'This view is not allowed to write to your clipboard');
+}
+
+// ---- the address bar and its buttons ----
+$('back').onclick = () => { send({t: 'nav', action: 'back'}); focusStage(); };
+$('fwd').onclick = () => { send({t: 'nav', action: 'forward'}); focusStage(); };
+$('reload').onclick = () => { send({t: 'nav', action: 'reload'}); focusStage(); };
+urlEl.addEventListener('focus', () => { if (!urlEl.readOnly) urlEl.select(); });
+urlEl.addEventListener('blur', paint);
+$('where').addEventListener('submit', e => {
+  e.preventDefault();
+  if (urlEl.readOnly || !urlEl.value.trim()) return;
+  send({t: 'nav', action: 'goto', url: urlEl.value.trim()});
+  focusStage();
+});
+$('kRfb').onclick = () => pick('rfb');
+$('kCast').onclick = () => pick('cast');
+function pick(k) { if (k === kind) return; wantKind = k; retries = 0; start(); }
+
+// ---- out of the conversation: a bigger view, a tab of its own ----
+$('big').onclick = async () => {
+  const want = ctx.displayMode === 'fullscreen' ? 'inline' : 'fullscreen';
+  try {
+    const r = await host.request('ui/request-display-mode', {mode: want});
+    if (r && r.mode) applyContext({displayMode: r.mode});
+  } catch (_) {}
+};
+$('pop').onclick = async () => {
+  if (!fresh(ticket)) { try { await refresh(false); } catch (_) {} }
+  if (!ticket || !ticket.link) return;
+  try {
+    if (greeted && !caps.openLinks) throw new Error('not offered');
+    const r = await host.request('ui/open-link', {url: ticket.link});
+    if (r && r.isError) throw new Error('refused');
+  } catch (_) {
+    if (!window.open(ticket.link, '_blank', 'noopener')) say('The link could not be opened from here: ask for it in the conversation.');
+  }
+};
+
+// ---------------------------------------------------------------------
+// One live view of a session at a time: the newest. Each tool call that
+// shows a session leaves a view in the conversation, and every one of them
+// connected would be a browser watched many times over.
+// ---------------------------------------------------------------------
+function channel() {
+  if (chan || !sessionId) return;
+  try { chan = new BroadcastChannel('chromemcp-view:' + sessionId); } catch (_) { return; }
+  chan.onmessage = e => {
+    const m = e.data;
+    if (!m || m.id === instance || typeof m.key !== 'number') return;
+    if (m.key > maxSeen) maxSeen = m.key;
+    const newer = m.key > myKey || (m.key === myKey && m.id > instance);
+    if (newer) return yieldTo();
+    if (m.t === 'hello' && !superseded) chan.postMessage({t: 'here', id: instance, key: myKey});
+  };
+}
+function announce() { channel(); if (chan) chan.postMessage({t: 'hello', id: instance, key: myKey}); }
+function yieldTo() {
+  if (superseded) return;
+  superseded = true; epoch++; teardown(); setControl(false, true);
+  setState('superseded', 'This browser is shown in a newer view further down.', {label: 'Show it here', run: () => {
+    superseded = false; myKey = maxSeen = Math.max(Date.now(), maxSeen + 1); announce(); retries = 0; start({claim: true});
+  }});
+}
+
+// ---------------------------------------------------------------------
+// Not watching is not watching: a view out of sight lets go of the
+// session, which would otherwise never be idle enough to park.
+// ---------------------------------------------------------------------
+let inView = true, hiddenTimer = 0;
+function pause(why, auto) {
+  epoch++; teardown(); autoPaused = !!auto;
+  setState('paused', why, {label: 'Resume', run: () => { retries = 0; start(); }});
+}
+function watching() {
+  const v = !document.hidden && inView;
+  clearTimeout(hiddenTimer);
+  if (!v) hiddenTimer = setTimeout(() => { if (state === 'live' || state === 'connecting') pause('Paused while out of sight.', true); }, 120000);
+  else if (autoPaused && state === 'paused') { retries = 0; start(); }
+}
+document.addEventListener('visibilitychange', watching);
+if (window.IntersectionObserver) new IntersectionObserver(es => { inView = es[es.length - 1].isIntersecting; watching(); }).observe(app);
+setInterval(() => {
+  if (state === 'live' && Date.now() - lastActivity > 20 * 60000) pause('Paused after 20 minutes with nothing happening.', false);
+}, 30000);
+
+// ---------------------------------------------------------------------
+// The tool call this view belongs to
+// ---------------------------------------------------------------------
+function onInput(p) {
+  const a = (p && p.arguments) || {};
+  if (typeof a.session_id === 'string' && a.session_id) sessionId = a.session_id;
+  if (state === 'init') setState('waiting');
+  // The result is what starts the view. One that never comes -- a view
+  // started again by a host that kept only the call -- is asked for.
+  if (sessionId) setTimeout(() => { if (!resulted && !ticket && state === 'waiting' && !superseded) { announce(); start(); } }, 8000);
+}
+let resulted = false;
+function onResult(p) {
+  // Once. It may come after the view has gone ahead without it (onInput),
+  // and then it is still the better word on the session: the call that
+  // made it may have started a parked one.
+  if (resulted) return;
+  resulted = true;
+  const words = textOf(p);
+  if (p.isError) return setState('error', words || 'The browser could not be shown.');
+  const sc = p.structuredContent;
+  const t = (p._meta && p._meta[META]) || (sc && sc.base ? sc : null) || ticketFromText(words);
+  if (t) useTicket(t);
+  if (!sessionId) { const m = /\bs-[0-9a-f]{6,}\b/.exec(words); if (m) sessionId = m[0]; }
+  if (!ticket && !sessionId) return setState('error', 'This view was given no session to show.');
+  // Views of one session are ordered by when their tickets run out, which
+  // one read from a result's words knows as well.
+  myKey = (t && (t.expires || t.issued)) || 0;
+  if (myKey > maxSeen) maxSeen = myKey;
+  announce();
+  // A moment for a newer view of the same session to say it is there.
+  setTimeout(() => { if (!superseded) { retries = 0; start(); } }, 120);
+}
+host.on('ui/notifications/tool-input', onInput);
+host.on('ui/notifications/tool-input-partial', () => {});
+host.on('ui/notifications/tool-result', onResult);
+host.on('ui/notifications/tool-cancelled', p => { if (!ticket) setState('error', 'The call was cancelled' + (p.reason ? ': ' + p.reason : '.')); });
+host.on('ui/notifications/host-context-changed', applyContext);
+host.on('ui/resource-teardown', () => { epoch++; teardown(); return {}; });
+host.on('ping', () => ({}));
+window.addEventListener('pagehide', () => { epoch++; teardown(); });
+
+(async () => {
+  layout();
+  if (!host.embedded) return setState('error', 'This is chromemcp’s live view for a client that renders MCP Apps. Opened by itself it has no session to show.');
+  try {
+    const r = await host.request('ui/initialize', {
+      appInfo: {name: 'chromemcp-view', version: '1.0.0'},
+      appCapabilities: {availableDisplayModes: ['inline', 'fullscreen']},
+      protocolVersion: '2026-01-26',
+    }, 20000);
+    caps = r.hostCapabilities || {}; greeted = true;
+    applyContext(r.hostContext || {});
+  } catch (err) {
+    console.warn('chromemcp: the host did not answer ui/initialize', err);
+  }
+  // The host shows nothing, and sends nothing, until it hears this.
+  host.notify('ui/notifications/initialized');
+  if (state === 'init') setState('waiting');
+  layout();
+})();
+})();
+</script>
+</body>
+</html>

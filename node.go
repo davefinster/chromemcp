@@ -78,6 +78,9 @@ type nodeInfo struct {
 	Arch       string   `json:"arch"`
 	MaxRunning int      `json:"max_running"`
 	Running    []string `json:"running"`
+	// Features are things this node does that an older one did not, for a
+	// server to ask about before relying on one.
+	Features []string `json:"features,omitempty"`
 }
 
 type nodeLaunchRequest struct {
@@ -473,7 +476,8 @@ func (ns *nodeServer) running(id string) *nodeSession {
 }
 
 func (ns *nodeServer) info(w http.ResponseWriter, r *http.Request) {
-	info := nodeInfo{Version: version, OS: hostOS, OSVersion: osVersion(), Arch: goArch(), MaxRunning: ns.cfg.MaxRunning, Running: []string{}}
+	info := nodeInfo{Version: version, OS: hostOS, OSVersion: osVersion(), Arch: goArch(), MaxRunning: ns.cfg.MaxRunning, Running: []string{},
+		Features: []string{nodeFeatureExtensions}}
 	if v, err := ns.chromeVersion(); err == nil {
 		info.Chrome = v.Full
 	} else {

@@ -209,6 +209,7 @@ func serve(args []string) int {
 		uploadTTL  = fs.Duration("upload-ttl", envDuration("CHROMEMCP_UPLOAD_TTL", time.Hour), "how long an upload link stays valid")
 		verbose    = fs.Bool("verbose", false, "log the MCP SDK and Chrome's stderr chatter")
 
+		appToolsFlag = fs.String("app-tools", env("CHROMEMCP_APP_TOOLS", "session_view"), "the tools that open the live view inside the conversation, as an MCP App, in a client that renders them: any of session_view, session_start, session_resume, comma-separated; empty turns the app off (env CHROMEMCP_APP_TOOLS)")
 		guidance     = fs.String("guidance", env("CHROMEMCP_GUIDANCE", ""), "text for agents about this deployment -- the setups to prefer, which identity for what -- put first in the server's instructions and in session_start's description (env CHROMEMCP_GUIDANCE)")
 		guidanceFile = fs.String("guidance-file", env("CHROMEMCP_GUIDANCE_FILE", ""), "read -guidance from this file instead (env CHROMEMCP_GUIDANCE_FILE)")
 
@@ -331,7 +332,14 @@ func serve(args []string) int {
 	}
 	go mgr.reaper(ctx)
 
-	app := &mcpApp{mgr: mgr, guidance: text, calls: newCallLog()}
+	appv, err := newAppView(strings.Split(*appToolsFlag, ","), mgr.cfg.ViewBase)
+	if err != nil {
+		die(err)
+	}
+	app := &mcpApp{mgr: mgr, guidance: text, calls: newCallLog(), app: appv}
+	if appv != nil {
+		logf("live view as an MCP App at %s", appv.uri)
+	}
 	go dumpOnSignal(ctx, app.dumpState)
 	if text != "" {
 		logf("deployment guidance for agents: %d characters", len(text))
