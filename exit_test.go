@@ -26,7 +26,7 @@ func TestPublicAddr(t *testing.T) {
 	attached := []netip.Prefix{netip.MustParsePrefix("2001:4860:1:2::/64"), netip.MustParsePrefix("192.168.1.0/24")}
 	for addr, want := range map[string]bool{
 		"1.1.1.1": true, "151.101.1.1": true, "2606:4700::1111": true, "2001:4860:1:3::1": true, "::ffff:1.1.1.1": true,
-		"127.0.0.1": false, "10.0.64.116": false, "172.16.0.1": false, "192.168.1.1": false, "169.254.169.254": false,
+		"127.0.0.1": false, "10.1.2.3": false, "172.16.0.1": false, "192.168.1.1": false, "169.254.169.254": false,
 		"100.100.100.100": false, "100.64.0.1": false, "0.0.0.0": false, "224.0.0.1": false, "255.255.255.255": false,
 		"198.18.0.1": false, "::1": false, "::": false, "fe80::1": false, "fd7a:115c:a1e0::1": false, "ff02::1": false,
 		"::ffff:127.0.0.1": false, "::ffff:10.0.0.1": false,
