@@ -17,10 +17,11 @@ import (
 
 // simulateCast runs the pacer for twenty seconds of a page that changes
 // sixty times a second, over a link of one-way delay d and rate bytes/s that
-// buffers without limit. It returns the pictures a second that arrive and
-// how old the oldest of them is on arrival, once the first five seconds are
-// over.
-func simulateCast(p *castPacer, d time.Duration, rate, size int) (fps float64, oldest time.Duration) {
+// buffers without limit. Every lossy-th picture, if that is not 0, loses a
+// packet: it, and what comes behind it, waits for a round trip more. It
+// returns the pictures a second that arrive and how old the oldest of them
+// is on arrival, once the first five seconds are over.
+func simulateCast(p *castPacer, d time.Duration, rate, size, lossy int) (fps float64, oldest time.Duration) {
 	const step, warm, end = time.Millisecond, 5 * time.Second, 20 * time.Second
 	type event struct {
 		at  time.Time
@@ -28,7 +29,7 @@ func simulateCast(p *castPacer, d time.Duration, rate, size int) (fps float64, o
 	}
 	t0 := time.Unix(1000, 0)
 	made := map[*castFrame]time.Time{}
-	free, nextFrame := t0, t0
+	free, nextFrame, inOrder := t0, t0, t0
 	var acks []event
 	n := 0
 	for now := t0; now.Before(t0.Add(end)); now = now.Add(step) {
@@ -52,6 +53,13 @@ func simulateCast(p *castPacer, d time.Duration, rate, size int) (fps float64, o
 			}
 			free = free.Add(time.Duration(size) * time.Second / time.Duration(rate))
 			arrives := free.Add(d)
+			if lossy > 0 && int(seq)%lossy == 0 {
+				arrives = arrives.Add(2 * d)
+			}
+			if arrives.Before(inOrder) {
+				arrives = inOrder
+			}
+			inOrder = arrives
 			acks = append(acks, event{arrives.Add(d), seq})
 			if arrives.After(t0.Add(warm)) && arrives.Before(t0.Add(end)) {
 				n++
@@ -71,17 +79,19 @@ func TestCastPacerLinks(t *testing.T) {
 		d      time.Duration
 		rate   int
 		size   int
+		lossy  int
 		fps    float64       // at least
 		oldest time.Duration // at most
 	}{
-		{"far and wide", 85 * time.Millisecond, 70 * Mbit, 150 * kB, 25, 350 * time.Millisecond},
-		{"far, 10 Mbit/s", 85 * time.Millisecond, 10 * Mbit, 150 * kB, 4, 700 * time.Millisecond},
-		{"far, 1 Mbit/s", 85 * time.Millisecond, 1 * Mbit, 150 * kB, 0.6, 3 * time.Second},
-		{"near", 5 * time.Millisecond, 100 * Mbit, 150 * kB, 45, 150 * time.Millisecond},
+		{"far and wide", 85 * time.Millisecond, 70 * Mbit, 150 * kB, 0, 25, 350 * time.Millisecond},
+		{"far, wide, lossy", 76 * time.Millisecond, 100 * Mbit, 150 * kB, 20, 45, 400 * time.Millisecond},
+		{"far, 10 Mbit/s", 85 * time.Millisecond, 10 * Mbit, 150 * kB, 0, 4, 700 * time.Millisecond},
+		{"far, 1 Mbit/s", 85 * time.Millisecond, 1 * Mbit, 150 * kB, 0, 0.6, 3 * time.Second},
+		{"near", 5 * time.Millisecond, 100 * Mbit, 150 * kB, 0, 45, 150 * time.Millisecond},
 	} {
-		fps, oldest := simulateCast(newCastPacer(true), tc.d, tc.rate, tc.size)
-		_, before := simulateCast(newCastPacer(false), tc.d, tc.rate, tc.size)
-		t.Logf("%-15s %5.1f pictures/s, at most %4d ms old (sent as they come: %d ms)", tc.name, fps, oldest.Milliseconds(), before.Milliseconds())
+		fps, oldest := simulateCast(newCastPacer(true), tc.d, tc.rate, tc.size, tc.lossy)
+		_, before := simulateCast(newCastPacer(false), tc.d, tc.rate, tc.size, tc.lossy)
+		t.Logf("%-16s %5.1f pictures/s, at most %4d ms old (sent as they come: %d ms)", tc.name, fps, oldest.Milliseconds(), before.Milliseconds())
 		if fps < tc.fps || oldest > tc.oldest {
 			t.Errorf("%s: %.1f pictures/s, up to %v old; want at least %.1f, at most %v", tc.name, fps, oldest, tc.fps, tc.oldest)
 		}

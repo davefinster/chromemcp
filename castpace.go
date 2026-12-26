@@ -24,7 +24,7 @@ import (
 
 const (
 	castWindowStart = 2
-	castWindowMax   = 16
+	castWindowMax   = 32
 	// A picture that takes longer than the link's quickest by as much again
 	// has waited in a queue: pictures differ in size, and a far link's
 	// timings vary more. These are the least and the most that may be. The
@@ -32,6 +32,12 @@ const (
 	// time on it: twice that is one picture waiting behind another.
 	castSlackMin = 100 * time.Millisecond
 	castSlackMax = 250 * time.Millisecond
+	// A packet lost on a far link holds up every picture behind it for a
+	// round trip or two, and that is over by itself. A queue is not: only
+	// when no picture has been on time for twice the quickest, within
+	// these, is the window too wide.
+	castLateMin = 100 * time.Millisecond
+	castLateMax = 500 * time.Millisecond
 	// castBaseAge is how long a quickest time is believed. The path can
 	// change under a view, to a slower one that is no queue at all.
 	castBaseAge = 15 * time.Second
@@ -77,6 +83,12 @@ type castPacer struct {
 	// older the one before's.
 	base, older time.Duration
 	baseSince   time.Time
+	// good is when a picture was last on time.
+	good time.Time
+	// held says a picture has had to wait since the window last changed. It
+	// may have been behind a lost packet, where a wider window would have
+	// kept the link busy, so it counts once pictures are on time again.
+	held bool
 }
 
 type castSent struct {
@@ -162,14 +174,18 @@ func (p *castPacer) adapt(seq uint32, took time.Duration, held bool, now time.Ti
 	if p.older > 0 && p.older < base {
 		base = p.older
 	}
-	switch {
-	case took > base+min(max(base, castSlackMin), castSlackMax):
-		if p.window > 1 && seq > p.shrunk {
+	p.held = p.held || held
+	if took > base+min(max(base, castSlackMin), castSlackMax) {
+		if now.Sub(p.good) >= min(max(2*base, castLateMin), castLateMax) && p.window > 1 && seq > p.shrunk {
 			p.window /= 2
-			p.turned, p.shrunk = p.seq, p.seq
+			p.turned, p.shrunk, p.held = p.seq, p.seq, false
 		}
-	case held && seq > p.turned && p.window < castWindowMax:
+		return
+	}
+	p.good = now
+	if p.held && seq > p.turned && p.window < castWindowMax {
 		p.window++
+		p.held = false
 		p.turned = p.seq + 1 // the next one goes in an old one's place; the one after fills the new
 	}
 }
