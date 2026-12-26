@@ -937,7 +937,11 @@ server ── mutual TLS ──▶ tailscale serve --tcp 9310 ──▶ chromemc
   ([security keys](#security-keys-at-the-live-view)), and an extension's
   popup opens as a tab from a button in the view
   ([a password manager](#a-password-manager-in-the-session)). Any session
-  without a display gets one, headless sessions here included.
+  without a display gets one, headless sessions here included. Its pictures
+  go out only as fast as the viewer draws them (`castpace.go`): the viewer
+  acknowledges each, a few at most are on their way, and of those that wait
+  only the newest is kept, so a click or a change of tab over a slow link
+  shows after one or two pictures and not after everything queued before it.
 - **`disable_passkeys` where a key cannot be passed.** A security-key or
   passkey request that is not passed to the live view opens the browser's
   own WebAuthn dialog, which no live view can show, and which on a Mac node

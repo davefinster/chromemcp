@@ -460,6 +460,14 @@ func TestHumanTools(t *testing.T) {
 // order: a node's link is about 100 ms there and back; the test uses 150.
 func slowProxy(t *testing.T, addr string, delay time.Duration) string {
 	t.Helper()
+	return narrowProxy(t, addr, delay, 0)
+}
+
+// narrowProxy is slowProxy over a link that also carries only so many bytes
+// a second each way (0: no limit). Like the sockets of a real path it takes
+// in far more than it has delivered.
+func narrowProxy(t *testing.T, addr string, delay time.Duration, rate int) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -486,6 +494,9 @@ func slowProxy(t *testing.T, addr string, delay time.Duration) string {
 		}()
 		for c := range ch {
 			time.Sleep(time.Until(c.at))
+			if rate > 0 {
+				time.Sleep(time.Duration(len(c.b)) * time.Second / time.Duration(rate))
+			}
 			if _, err := dst.Write(c.b); err != nil {
 				break
 			}

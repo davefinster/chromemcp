@@ -17,6 +17,11 @@ package main
 // Chrome renders only that one; and then tells the session its idea of the
 // front tab is stale, so the agent's next action brings its own tab back.
 //
+// Pictures go out no faster than the viewer takes them (castpace.go): it
+// asks for that with cast.ws?v=2, and then gets each as a binary message and
+// answers it with an ack. Without the v=2 they are JSON, as they were for the
+// pages a client may still hold.
+//
 // What it cannot do is what the page never sees: a native dialog, the
 // browser's own menus and toolbar. Two of those have a way round. A request
 // for a security key is passed to the viewer's own browser (keys.go). And an
@@ -46,7 +51,8 @@ import (
 
 // castIn is one message from the viewer page.
 type castIn struct {
-	T          string  `json:"t"`              // mouse, wheel, key, text, paste, copy, tab, newtab, closetab, nav, ext
+	T          string  `json:"t"`              // ack, mouse, wheel, key, text, paste, copy, tab, newtab, closetab, nav, ext
+	N          uint32  `json:"n,omitempty"`    // ack: the frame's number
 	Type       string  `json:"type,omitempty"` // mousePressed/Released/Moved; keyDown/keyUp
 	X          float64 `json:"x,omitempty"`
 	Y          float64 `json:"y,omitempty"`
@@ -78,6 +84,8 @@ type caster struct {
 	cc  *cdpConn
 	ws  *websocket.Conn
 	ctx context.Context
+	// pace holds the pictures to send.
+	pace *castPacer
 
 	mu      sync.Mutex
 	target  target.ID
@@ -130,7 +138,8 @@ func (h *viewHandler) cast(w http.ResponseWriter, r *http.Request, sid string) {
 	logf("session %s: screencast view connected from %s", sid, r.RemoteAddr)
 	defer logf("session %s: screencast view disconnected", sid)
 
-	v := &caster{s: s, cc: cc, ws: c, ctx: ctx, pages: map[target.ID]*target.Info{}}
+	v := &caster{s: s, cc: cc, ws: c, ctx: ctx, pages: map[target.ID]*target.Info{}, pace: newCastPacer(r.URL.Query().Get("v") == "2")}
+	go v.pace.run(ctx, v.sendFrame)
 	go cc.events(v.handle)
 	if err := v.start(current); err != nil {
 		c.Close(websocket.StatusInternalError, err.Error())
@@ -166,6 +175,10 @@ func (h *viewHandler) cast(w http.ResponseWriter, r *http.Request, sid string) {
 		}
 		var in castIn
 		if json.Unmarshal(data, &in) != nil {
+			continue
+		}
+		if in.T == "ack" { // the page's doing, not the person's
+			v.pace.ack(in.N, time.Now())
 			continue
 		}
 		s.touch()
@@ -239,6 +252,7 @@ func (v *caster) attach(id target.ID) error {
 	}
 	v.mu.Lock()
 	v.target, v.sid = id, res.SessionID
+	v.pace.clear()
 	v.mu.Unlock()
 	v.cc.send(v.ctx, res.SessionID, "Page.bringToFront", nil)
 	// The session's cached front tab is no longer in front; its next action
@@ -265,17 +279,21 @@ func (v *caster) handle(m *cdproto.Message) {
 		if json.Unmarshal(m.Params, &ev) != nil {
 			return
 		}
-		// Every frame is acknowledged, or Chrome sends no more.
+		// Every frame is acknowledged, or Chrome sends no more; and at once,
+		// however far behind the viewer is, because a frame Chrome holds back
+		// may be the page's last change, which it would not send again.
 		v.cc.send(v.ctx, m.SessionID, "Page.screencastFrameAck", map[string]any{"sessionId": ev.SessionID})
-		v.mu.Lock()
-		current := m.SessionID == v.sid
-		v.mu.Unlock()
-		if !current {
+		img, err := base64.StdEncoding.DecodeString(ev.Data)
+		if err != nil {
 			return
 		}
-		w, h := frameSize(&ev)
-		b, _ := json.Marshal(map[string]any{"t": "frame", "data": ev.Data, "w": w, "h": h})
-		v.ws.Write(v.ctx, websocket.MessageText, b)
+		f := &castFrame{jpeg: img}
+		f.w, f.h = frameSize(&ev)
+		v.mu.Lock()
+		if m.SessionID == v.sid {
+			v.pace.offer(f)
+		}
+		v.mu.Unlock()
 	case "Target.targetCreated":
 		var ev target.EventTargetCreated
 		if json.Unmarshal(m.Params, &ev) != nil || ev.TargetInfo == nil {
@@ -333,6 +351,16 @@ func (v *caster) handle(m *cdproto.Message) {
 			v.sendTabs()
 		}
 	}
+}
+
+// sendFrame writes one picture to the viewer, as the kind of message it
+// reads.
+func (v *caster) sendFrame(f *castFrame, seq uint32) error {
+	if v.pace.acks {
+		return v.ws.Write(v.ctx, websocket.MessageBinary, f.message(seq))
+	}
+	b, _ := json.Marshal(map[string]any{"t": "frame", "data": f.jpeg, "w": f.w, "h": f.h})
+	return v.ws.Write(v.ctx, websocket.MessageText, b)
 }
 
 // frameSize is the size, in the page's CSS pixels, that a frame shows --
@@ -656,21 +684,38 @@ body { display:flex; flex-direction:column }
 </style></head>
 <body>
 <div id="bar"><span id="tabs"></span><span id="exts"></span><span id="status">connecting…</span></div>
-<div id="stage" tabindex="0"><img id="screen" alt=""></div>
+<div id="stage" tabindex="0"><canvas id="screen" width="1" height="1"></canvas></div>
 <script nonce="%[1]s">
 (() => {
   const screen = document.getElementById('screen'), stage = document.getElementById('stage');
   const status = document.getElementById('status'), tabsEl = document.getElementById('tabs'), extsEl = document.getElementById('exts');
-  const url = new URL('cast.ws', location.href); url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(url);
-  let fw = 0, fh = 0;
+  const url = new URL('cast.ws?v=2', location.href); url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(url); ws.binaryType = 'arraybuffer';
+  const g = screen.getContext('2d');
+  let fw = 0, fh = 0, drawn = 0;
   const send = m => { if (ws.readyState === 1) ws.send(JSON.stringify(m)); };
   ws.onopen = () => { status.textContent = 'live'; stage.focus(); };
   ws.onclose = e => { status.textContent = 'disconnected' + (e.reason ? ': ' + e.reason : '') + ' — reload to reconnect'; };
+  // A picture (castpace.go): its number and size, then the JPEG. It is
+  // acknowledged once it has been dealt with, whatever came of it, since the
+  // server waits for that before it sends many more.
+  const draw = async buf => {
+    const d = new DataView(buf), n = d.getUint32(0);
+    try {
+      const bmp = await createImageBitmap(new Blob([new Uint8Array(buf, 12)], {type: 'image/jpeg'}));
+      if (n > drawn) {
+        drawn = n; fw = d.getFloat32(4); fh = d.getFloat32(8);
+        if (screen.width !== bmp.width || screen.height !== bmp.height) { screen.width = bmp.width; screen.height = bmp.height; }
+        g.drawImage(bmp, 0, 0);
+      }
+      bmp.close();
+    } catch (_) {}
+    send({t: 'ack', n});
+  };
   ws.onmessage = e => {
+    if (typeof e.data !== 'string') { draw(e.data); return; }
     const m = JSON.parse(e.data);
-    if (m.t === 'frame') { fw = m.w; fh = m.h; screen.src = 'data:image/jpeg;base64,' + m.data; }
-    else if (m.t === 'tabs') {
+    if (m.t === 'tabs') {
       tabsEl.replaceChildren(...m.tabs.map(t => {
         const b = document.createElement('button');
         b.className = 'tab' + (t.current ? ' cur' : ''); b.textContent = t.title || t.url || 'tab'; b.title = t.url;
@@ -690,9 +735,9 @@ body { display:flex; flex-direction:column }
     }
   };
   const mods = e => (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
-  // The frame's size in page pixels; the image's own when none came with it.
+  // The frame's size in page pixels; the picture's own when none came with it.
   const at = e => {
-    const r = screen.getBoundingClientRect(), w = fw || screen.naturalWidth, h = fh || screen.naturalHeight;
+    const r = screen.getBoundingClientRect(), w = fw || screen.width, h = fh || screen.height;
     return {x: (e.clientX - r.left) * w / r.width, y: (e.clientY - r.top) * h / r.height};
   };
   const btn = b => ['left', 'middle', 'right', 'back', 'forward'][b] || 'none';
@@ -713,7 +758,7 @@ body { display:flex; flex-direction:column }
   stage.addEventListener('keyup', e => key('keyUp', e));
   // The paste shortcut sends the viewer's clipboard text instead (paste.go).
   const say = chromemcpPaste(t => t instanceof Node && stage.contains(t), text => { send({t: 'paste', text}); });
-  ws.addEventListener('message', e => { const m = JSON.parse(e.data); if (m.t === 'paste' || m.t === 'note') say(m.msg); });
+  ws.addEventListener('message', e => { if (typeof e.data !== 'string') return; const m = JSON.parse(e.data); if (m.t === 'paste' || m.t === 'note') say(m.msg); });
   // A security key the session's page asks for is answered here (keys.go).
   chromemcpKeys(say);
 })();

@@ -486,38 +486,43 @@ const wsURL = p => ticket.base.replace(/^http/, 'ws') + p;
 const send = m => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
 
 // ---- the page alone: a screencast, and input sent back ----
-let frameNo = 0, drawn = 0;
+let drawn = 0;
 const g = screen.getContext('2d');
 function connectCast(my) {
   screen.hidden = false; rfbEl.hidden = true;
   let w;
-  try { w = ws = new WebSocket(wsURL('/cast.ws')); }
+  try { w = ws = new WebSocket(wsURL('/cast.ws?v=2')); }
   catch (err) { return dropped(my, err.message); }
+  w.binaryType = 'arraybuffer';
+  drawn = 0; // each connection numbers its pictures from 1
   w.onerror = () => {};
   w.onclose = e => { if (ws === w) ws = null; dropped(my, e.reason); };
   w.onmessage = e => {
+    if (typeof e.data !== 'string') { lastActivity = Date.now(); draw(e.data, w, my); return; }
     let m; try { m = JSON.parse(e.data); } catch (_) { return; }
-    if (m.t === 'frame') { lastActivity = Date.now(); draw(m, my); }
-    else if (m.t === 'tabs') { tabs = m.tabs || []; paint(); }
+    if (m.t === 'tabs') { tabs = m.tabs || []; paint(); }
     else if (m.t === 'ext') { exts = (Array.isArray(m.list) ? m.list : []).filter(x => x && x.id); paint(); }
     else if (m.t === 'paste') { if (pendingPaste) { pendingPaste(m.msg); pendingPaste = null; } else say(m.msg); }
     else if (m.t === 'copy') { toClipboard(m.text); }
     else if (m.t === 'note') { say(m.msg); }
   };
 }
-async function draw(m, my) {
-  const n = ++frameNo;
-  const bin = atob(m.data), bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  let bmp;
-  try { bmp = await createImageBitmap(new Blob([bytes], {type: 'image/jpeg'})); } catch (_) { return; }
+// A picture (castpace.go): its number and size, then the JPEG. It is
+// acknowledged once it has been dealt with, whatever came of it, since the
+// server waits for that before it sends many more.
+async function draw(buf, w, my) {
+  const d = new DataView(buf), n = d.getUint32(0);
+  let bmp = null;
+  try { bmp = await createImageBitmap(new Blob([new Uint8Array(buf, 12)], {type: 'image/jpeg'})); } catch (_) {}
+  if (w.readyState === 1) w.send(JSON.stringify({t: 'ack', n}));
+  if (!bmp) return;
   if (my !== epoch || n < drawn) { bmp.close && bmp.close(); return; }
   drawn = n;
   if (screen.width !== bmp.width || screen.height !== bmp.height) { screen.width = bmp.width; screen.height = bmp.height; }
   g.drawImage(bmp, 0, 0);
   bmp.close && bmp.close();
-  const w = m.w || bmp.width, h = m.h || bmp.height;
-  if (w !== fw || h !== fh) { fw = w; fh = h; layout(); }
+  const pw = d.getFloat32(4) || bmp.width, ph = d.getFloat32(8) || bmp.height;
+  if (pw !== fw || ph !== fh) { fw = pw; fh = ph; layout(); }
   if (state !== 'live') live(my);
 }
 
