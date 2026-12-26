@@ -92,7 +92,7 @@ func (m *manager) withTab(ctx context.Context, sessionID, tabRef string, fn func
 		return err
 	}
 	s.focus(ctx, t)
-	return fn(ctx, s, t)
+	return s.exit.explain(fn(ctx, s, t))
 }
 
 // focus brings a tab to the front before it is worked on. Headless Chrome

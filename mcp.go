@@ -82,7 +82,9 @@ what most sites expect of an ordinary visitor. session_start device="linux" is t
 server's own Chrome as it is, for comparing how a site treats the two. Where this
 server has a Mac node, device="mac" is a real Mac's Chrome (its own GPU and fonts,
 nothing emulated but the headless tells), headless or headful, with identities as
-anywhere else. timezone and locale are set per session the same way.`
+anywhere else. timezone and locale are set per session the same way. Where this server
+has exits, exit="<name>" sends the session's traffic out through a machine in another
+place, for pages that depend on the visitor's country.`
 
 type mcpApp struct {
 	mgr   *manager
@@ -259,6 +261,7 @@ type sessionStartIn struct {
 	Device   string `json:"device,omitempty" jsonschema:"device profile the browser presents to sites: windows (the default: a Windows 11 PC running Chrome, with Windows user agent and client hints, navigator.platform Win32, 1920x1080 screen, NVIDIA GPU strings) or linux (this server's own Chrome as it is, no emulation), or mac where offered (a real Mac's Chrome on a node: its own GPU and fonts)"`
 	Timezone string `json:"timezone,omitempty" jsonschema:"IANA time zone the browser runs in, e.g. Europe/London or Australia/Sydney (default: the zone of the machine Chrome runs on -- this server's own, which is UTC in a stock container unless the deployment sets TZ; for device=mac, the Mac's)"`
 	Locale   string `json:"locale,omitempty" jsonschema:"browser language as a tag, e.g. en-US, en-GB, de-DE: sets Accept-Language, navigator.language and the Intl defaults (default: the language of the machine Chrome runs on -- this server's, en-US in a stock container; for device=mac, the Mac account's)"`
+	Exit     string `json:"exit,omitempty" jsonschema:"where the browser's traffic reaches the internet from, for a page that depends on the visitor's country: a machine elsewhere that makes the connections, so sites see its address. timezone and locale default to that place's. Pages load more slowly, and not at all while that machine is down. Not with device=mac. Leave out for this server's own connection"`
 	URL      string `json:"url,omitempty" jsonschema:"open this URL right away"`
 	// DisablePasskeys is passkeys.go's switch.
 	DisablePasskeys bool `json:"disable_passkeys,omitempty" jsonschema:"hide passkeys and security keys (WebAuthn) from sites for this session, so a sign-in offers its other methods -- a phone prompt, a code -- and never asks for a key at all. Only when the owner asks for it: without it, a security-key request in a session they are watching is passed to their own browser and key, and a password manager extension in the session answers passkeys itself"`
@@ -447,7 +450,7 @@ type devtoolsCallIn struct {
 // moment it exists. The SDK also validates calls against this and fills the
 // defaults in, so the handler sees the same resolution a reader of the
 // schema expects.
-func sessionStartSchema(names []string) *jsonschema.Schema {
+func sessionStartSchema(names, exits []string) *jsonschema.Schema {
 	s, err := jsonschema.For[sessionStartIn](nil)
 	if err != nil {
 		panic(err)
@@ -460,6 +463,14 @@ func sessionStartSchema(names []string) *jsonschema.Schema {
 	}
 	s.Properties["device"].Enum = devs
 	s.Properties["device"].Default = json.RawMessage(strconv.Quote(defaultDevice))
+	if len(exits) == 0 {
+		delete(s.Properties, "exit")
+		s.PropertyOrder = slices.DeleteFunc(s.PropertyOrder, func(p string) bool { return p == "exit" })
+	} else {
+		for _, n := range exits {
+			s.Properties["exit"].Enum = append(s.Properties["exit"].Enum, n)
+		}
+	}
 	exts := []any{}
 	for _, n := range knownExtensionNames() {
 		exts = append(exts, n)
@@ -508,7 +519,7 @@ func (a *mcpApp) register(s *mcp.Server) {
 	}
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "session_start",
-		InputSchema: sessionStartSchema(a.mgr.deviceNames()),
+		InputSchema: sessionStartSchema(a.mgr.deviceNames(), a.mgr.exitNames()),
 		Description: "Start a new Chrome: a fresh profile (nothing logged in, no history), or a copy of a saved identity's profile " +
 			"(already logged in as that user). Returns the session_id every other tool needs. Headless by default; " +
 			"mode=headful for a browser a person can watch and drive (session_view), or for sites that block headless Chrome. " +
@@ -749,7 +760,7 @@ func (a *mcpApp) register(s *mcp.Server) {
 // ---- session tools ----
 
 func (a *mcpApp) sessionStart(ctx context.Context, req *mcp.CallToolRequest, in sessionStartIn) (*mcp.CallToolResult, any, error) {
-	o := startOptions{Mode: in.Mode, Identity: in.Identity, Label: in.Label, Device: in.Device, Timezone: in.Timezone, Locale: in.Locale,
+	o := startOptions{Mode: in.Mode, Identity: in.Identity, Label: in.Label, Device: in.Device, Timezone: in.Timezone, Locale: in.Locale, Exit: in.Exit,
 		NoPasskeys: in.DisablePasskeys, Extensions: in.Extensions}
 	if in.Viewport != "" {
 		w, h, err := parseViewport(in.Viewport)
@@ -768,6 +779,9 @@ func (a *mcpApp) sessionStart(ctx context.Context, req *mcp.CallToolRequest, in 
 		if d, err := lookupDevice(s.meta.Device); err == nil {
 			r.addf("sites see %s.", d.Description)
 		}
+	}
+	if s.meta.Exit != "" {
+		r.addf("its traffic leaves through exit %s, so sites see that address. If the exit goes down, pages fail to load; they are never loaded directly instead.", s.meta.Exit)
 	}
 	if s.meta.NoPasskeys {
 		r.addf("passkeys and security keys are hidden from sites in this session: a sign-in will offer its other methods.")
@@ -1990,6 +2004,7 @@ func (a *mcpApp) devtoolsFor(ctx context.Context, sessionID string) (*devtoolsCl
 	s.touch()
 	if s.devtools == nil {
 		s.devtools = newDevToolsClient(s.meta.ID, a.mgr.cfg.DevToolsMCP, s.chrome.debugPort(), a.mgr.cfg.DevToolsWait, a.mgr.cfg.Verbose)
+		s.devtools.viaExit = s.exit != nil
 	}
 	s.syncTabs(ctx)
 	u, _ := s.pageInfo()

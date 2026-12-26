@@ -56,6 +56,10 @@ type devtoolsClient struct {
 	cmd     *exec.Cmd
 	tools   []*mcp.Tool
 	closed  bool
+
+	// viaExit: the session has an exit (exit.go), and what this server
+	// does for it should not name its pages to anyone from here.
+	viaExit bool
 }
 
 // newDevToolsClient is the passthrough of the session called label, to the
@@ -123,6 +127,10 @@ func (dc *devtoolsClient) connect(ctx context.Context) (*mcp.ClientSession, []*m
 		"--screenshotFormat", "jpeg",
 		"--screenshotQuality", "70",
 	)
+	if dc.viaExit {
+		// Performance traces otherwise look their page up with Google.
+		args = append(args, "--no-performance-crux")
+	}
 	cmd := exec.Command(parts[0], args...)
 	cmd.Env = append(os.Environ(), "CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1")
 	if dc.verbose {

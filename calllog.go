@@ -364,7 +364,7 @@ const (
 // something of besides its length. Numbers and flags are always shown.
 var shownArgs = map[string]argKind{
 	"tab": argWord, "ref": argWord, "mode": argWord, "identity": argWord, "device": argWord,
-	"timezone": argWord, "locale": argWord, "viewport": argWord, "action": argWord,
+	"timezone": argWord, "locale": argWord, "exit": argWord, "viewport": argWord, "action": argWord,
 	"direction": argWord, "button": argWord, "modifiers": argWord, "levels": argWord,
 	"format": argWord, "tool": argWord,
 	"selector": argLocator, "url_contains": argLocator,

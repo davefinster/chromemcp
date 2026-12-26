@@ -18,6 +18,7 @@ One Go binary, five parts:
 | identities | Named snapshots of a profile the owner has logged into — the persistent part. A session started *as* an identity begins already signed in. |
 | live view | Headful sessions render on an Xvnc display; a token link serves noVNC over the server's own websocket bridge, so a person can watch, take over, and sign in where no agent can (passkeys, 2FA). A security-key or passkey request made in the session is passed to the browser the person is watching from, where the key is ([security keys](#security-keys-at-the-live-view)). A session with no display — a node's, or a headless one — gets a screencast view instead: frames from DevTools, mouse and keys sent back. In either, the paste shortcut types the person's own clipboard (a password from their password manager) into the field that has focus in the session. A client that renders MCP Apps (claude.ai) draws the same view inside the conversation, beside the call that opened it ([the live view in the conversation](#the-live-view-in-the-conversation)). |
 | nodes | `chromemcp node` on another machine — a Mac — runs sessions' Chrome for the server over mutual TLS, so `device=mac` is a real Mac's Chrome with its own GPU and fonts ([Nodes](#nodes)). |
+| exits | `session_start exit=au` sends a session's traffic out through a small machine elsewhere, `chromemcp node -exit`, so sites see that machine's address and country, with nothing going around it ([Exits](#exits)). |
 
 ## Tools
 
@@ -449,7 +450,8 @@ matter:
 | `-app-tools` | `CHROMEMCP_APP_TOOLS` | `session_view`: the tools whose calls open the live view in the conversation, any of `session_view`, `session_start`, `session_resume`; empty turns it off ([the live view in the conversation](#the-live-view-in-the-conversation)) |
 | `-guidance`, `-guidance-file` | `CHROMEMCP_GUIDANCE`, `CHROMEMCP_GUIDANCE_FILE` | none ([Deployment guidance](#deployment-guidance)) |
 | `-node NAME=URL` | `CHROMEMCP_NODES` (space-separated) | none; repeatable ([Nodes](#nodes)) |
-| `-node-cert`, `-node-key`, `-node-ca` | `CHROMEMCP_NODE_CERT`, `…_KEY`, `…_CA` | the client certificate presented to nodes, and the CA theirs chain to |
+| `-exit NAME=URL` | `CHROMEMCP_EXITS` (space-separated) | none; repeatable ([Exits](#exits)) |
+| `-node-cert`, `-node-key`, `-node-ca` | `CHROMEMCP_NODE_CERT`, `…_KEY`, `…_CA` | the client certificate presented to nodes and exits, and the CA theirs chain to |
 
 `GET /healthz` is unauthenticated and reports the version, the session
 counts, and whether headful sessions and the passthrough are available.
@@ -1018,6 +1020,57 @@ configured, and placed on the first node that reports macOS; a node's own
 that node's sessions to make room. One in the middle of an action is waited
 for, for up to a minute; then the new session fails, naming it.
 
+## Exits
+
+What a site shows depends on where its visitor is. An **exit** is a machine
+somewhere else — a Raspberry Pi on a home connection is plenty — that makes
+a session's connections, while its Chrome runs on this server as ever.
+`session_start exit=au` starts such a session; without `exit` nothing changes.
+
+```
+Chrome ── SOCKS5, 127.0.0.1:N ──▶ server ── mutual TLS, CONNECT ──▶ chromemcp node -exit ──▶ the site
+```
+
+- **An exit is a node** ([Nodes](#nodes)) started with `-exit`: the same
+  binary, port, certificates and `-allow-client`, and no Chrome needed. It
+  takes `CONNECT host:port`, looks the name up itself, and connects. An exit
+  node of a VPN is the usual tool for this, but it is a setting of a whole
+  machine, and here one session leaves through it while the next does not.
+- **It connects to the public internet only.** A page is somebody else's
+  code, and must not find the exit's own network at the other end: private,
+  link-local and CGNAT (tailnet) addresses are refused, as is any network the
+  machine is attached to, checked on the address after the lookup. Firewall
+  its account the same way, and there refuse one address more, which the
+  exit cannot know behind NAT: its own router's public one, where many show
+  their admin page to the inside.
+- **Nothing goes around it** (`exit.go`). A proxy setting alone leaks: with
+  only that, WebRTC sent a page's STUN request straight out and told the page
+  this server's own address (Chrome 158). So WebRTC is held to the proxy,
+  Chrome's own lookups are turned off, and loopback and link-local addresses
+  go to the exit too, which refuses them. Chrome does not use QUIC through a
+  SOCKS proxy.
+- **It fails closed.** With the exit down a session does not start or resume,
+  and a page does not load, with the exit's reason in the error.
+- **The session matches the place.** Time zone and language default to the
+  exit's (`-exit-timezone`, `-exit-locale`); `timezone` and `locale` override.
+- **Distance is paid for once.** The server keeps a few connections to an
+  exit in use open and authenticated ahead of need. At a 170 ms round trip
+  that took a news site's front page from 9.5 to 7.0 s, and its first
+  response from 1.6 to 0.8.
+- **Not with `device=mac`.** A node's Chrome uses that machine's connection.
+
+```bash
+chromemcp node -exit -exit-timezone Australia/Sydney -exit-locale en-AU -listen :9310 \
+  -tls-cert exit.crt -tls-key exit.key -client-ca ca.crt -allow-client chromemcp.example.com
+chromemcp serve ... -exit au=https://pi.example.ts.net:9310 \
+  -node-cert client.crt -node-key client.key -node-ca ca.crt
+```
+
+Over a long way with any packet loss, let the exit listen itself, as here,
+with the firewall admitting the server alone, rather than behind `tailscale
+serve`: that carries the traffic on tailscaled's own TCP, without the
+kernel's better handling of loss, and the exit is the side that sends.
+
 ## Tests
 
 `go test ./...` runs the OAuth stack against a fake authorization server,
@@ -1061,7 +1114,11 @@ park and resume with the cookie carried back, a Chrome killed on the node
 noticed and relaunched, and deletion reaching the node. `TestNodeMutualTLS`
 and `TestCertReload` need no Chrome: an unlisted certificate, one from
 another CA and none at all are refused, the launch request is bounded, and a
-renewed certificate is served without a restart. `TestPasteViewerCast`
+renewed certificate is served without a restart. `TestExitSessionIntegration`
+loads pages through an exit in the test process and tries the ways around it,
+WebRTC and loopback, first in a session without an exit, where they must get
+through, then in one with, where they must not; then it takes the exit away.
+`TestExitTunnel`, `TestExitWarm` and `TestPublicAddr` need no Chrome. `TestPasteViewerCast`
 opens a screencast view in a second session and presses the paste shortcut,
 as on Linux and as on a Mac, then a key straight after it. It checks that the
 session's field gets the text and then the key, and that the viewer says so.

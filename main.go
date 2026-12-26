@@ -15,6 +15,8 @@
 //	chromemcp serve ... -node mac=https://mac:9310 \   with sessions on a Mac node
 //	  -node-cert c.pem -node-key k.pem -node-ca ca.pem
 //	chromemcp node -tls-cert ... -client-ca ...       the node itself (node.go)
+//	chromemcp serve ... -exit au=https://pi:9310      with an exit to the internet elsewhere
+//	chromemcp node -exit ...                          the exit itself (exit.go)
 package main
 
 import (
@@ -111,7 +113,8 @@ usage: chromemcp <command> [flags]
 
 commands:
   serve        run the MCP server            chromemcp serve -http :8787 ...
-  node         run Chrome sessions for a server, on another machine (a Mac)
+  node         run Chrome sessions for a server, on another machine (a Mac),
+               or be the place its sessions reach the internet from (-exit)
   version      print the version
 
 `)
@@ -214,11 +217,13 @@ func serve(args []string) int {
 		guidanceFile = fs.String("guidance-file", env("CHROMEMCP_GUIDANCE_FILE", ""), "read -guidance from this file instead (env CHROMEMCP_GUIDANCE_FILE)")
 
 		nodes    multiFlag
+		exits    multiFlag
 		nodeCert = fs.String("node-cert", env("CHROMEMCP_NODE_CERT", ""), "client certificate this server presents to its nodes, PEM; re-read when it changes (env CHROMEMCP_NODE_CERT)")
 		nodeKey  = fs.String("node-key", env("CHROMEMCP_NODE_KEY", ""), "its key (env CHROMEMCP_NODE_KEY)")
 		nodeCA   = fs.String("node-ca", env("CHROMEMCP_NODE_CA", ""), "the CA nodes' certificates must chain to, PEM (env CHROMEMCP_NODE_CA)")
 	)
 	fs.Var(&chromeFlags, "chrome-flag", "extra Chrome command-line flag (repeatable; env CHROMEMCP_CHROME_FLAGS, space-separated)")
+	fs.Var(&exits, "exit", "a node started with -exit that sessions may reach the internet from, NAME=https://host:port, NAME being what an agent asks for, e.g. au (repeatable; uses the -node certificates; env CHROMEMCP_EXITS, space-separated)")
 	fs.Var(&nodes, "node", "a node that runs sessions this server cannot, NAME=https://host:port (repeatable; env CHROMEMCP_NODES, space-separated)")
 	fs.Parse(args)
 
@@ -274,16 +279,21 @@ func serve(args []string) int {
 	if len(nodeSpecs) == 0 {
 		nodeSpecs = strings.Fields(os.Getenv("CHROMEMCP_NODES"))
 	}
+	exitSpecs := []string(exits)
+	if len(exitSpecs) == 0 {
+		exitSpecs = strings.Fields(os.Getenv("CHROMEMCP_EXITS"))
+	}
 	var nodeClients []*nodeClient
-	if len(nodeSpecs) > 0 {
+	var exitNodes []*exitNode
+	if len(nodeSpecs)+len(exitSpecs) > 0 {
 		if *nodeCert == "" || *nodeKey == "" || *nodeCA == "" {
-			die(errors.New("-node needs -node-cert, -node-key and -node-ca: nodes speak mutual TLS only"))
+			die(errors.New("-node and -exit need -node-cert, -node-key and -node-ca: nodes speak mutual TLS only"))
 		}
 		tlsCfg, err := clientTLS(*nodeCert, *nodeKey, *nodeCA)
 		if err != nil {
 			die(fmt.Errorf("node tls: %w", err))
 		}
-		for _, spec := range nodeSpecs {
+		client := func(kind, spec string) *nodeClient {
 			name, u, err := parseNodeFlag(spec)
 			if err != nil {
 				die(err)
@@ -292,8 +302,14 @@ func serve(args []string) int {
 			if err != nil {
 				die(err)
 			}
-			nodeClients = append(nodeClients, n)
-			logf("node %s at %s", name, u)
+			logf("%s %s at %s", kind, name, u)
+			return n
+		}
+		for _, spec := range nodeSpecs {
+			nodeClients = append(nodeClients, client("node", spec))
+		}
+		for _, spec := range exitSpecs {
+			exitNodes = append(exitNodes, &exitNode{nodeClient: client("exit", spec)})
 		}
 	}
 
@@ -318,6 +334,7 @@ func serve(args []string) int {
 		UploadTTL:     *uploadTTL,
 		ViewBase:      strings.TrimSuffix(base, "/"),
 		Nodes:         nodeClients,
+		Exits:         exitNodes,
 		Verbose:       *verbose,
 	})
 	if err != nil {

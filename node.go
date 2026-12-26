@@ -34,6 +34,8 @@ package main
 //	DELETE /sessions/{id}/downloads/{name}
 //	PUT    /sessions/{id}/files/{name}         a file for a page's file picker
 //	DELETE /sessions/{id}/files/{name}
+//
+// and, on a node started with -exit, CONNECT host:port (exit.go).
 
 import (
 	"context"
@@ -67,6 +69,12 @@ type nodeConfig struct {
 	DisableFeatures []string
 	AllowClients    []string // client certificate names admitted; empty admits any the CA signed
 	Verbose         bool
+
+	// Exit lets a server's sessions make their connections from here
+	// (exit.go). exitDial replaces dialPublic in tests.
+	Exit     bool
+	ExitInfo exitInfo
+	exitDial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // nodeInfo is GET /v1/info.
@@ -81,6 +89,9 @@ type nodeInfo struct {
 	// Features are things this node does that an older one did not, for a
 	// server to ask about before relying on one.
 	Features []string `json:"features,omitempty"`
+	// Exit is set on a node that sessions elsewhere may use as their way
+	// out to the internet (exit.go).
+	Exit *exitInfo `json:"exit,omitempty"`
 }
 
 type nodeLaunchRequest struct {
@@ -195,6 +206,9 @@ func node(args []string) int {
 		maxRunning  = fs.Int("max-running", envInt("CHROMEMCP_NODE_MAX_RUNNING", 1), "most Chrome instances alive at once (env CHROMEMCP_NODE_MAX_RUNNING)")
 		maxAge      = fs.Duration("max-age", envDuration("CHROMEMCP_NODE_MAX_AGE", 72*time.Hour), "delete a session nothing has touched for this long -- a backstop for sessions the server forgot, beyond its own -max-age; 0 disables (env CHROMEMCP_NODE_MAX_AGE)")
 		features    = fs.String("disable-features", env("CHROMEMCP_NODE_DISABLE_FEATURES", defFeatures), "comma-separated Chrome features to turn off (env CHROMEMCP_NODE_DISABLE_FEATURES)")
+		exit        = fs.Bool("exit", envBool("CHROMEMCP_NODE_EXIT", false), "let the server's sessions reach the internet from here: connections to public addresses, made for a browser that runs elsewhere. Such a node needs no Chrome (env CHROMEMCP_NODE_EXIT)")
+		exitTZ      = fs.String("exit-timezone", env("CHROMEMCP_NODE_EXIT_TIMEZONE", ""), "the IANA time zone here, which a session using this exit gets unless it names another (env CHROMEMCP_NODE_EXIT_TIMEZONE)")
+		exitLocale  = fs.String("exit-locale", env("CHROMEMCP_NODE_EXIT_LOCALE", ""), "the browser language here, e.g. en-AU, likewise (env CHROMEMCP_NODE_EXIT_LOCALE)")
 		verbose     = fs.Bool("verbose", false, "log Chrome's stderr")
 	)
 	fs.Var(&allow, "allow-client", "a client certificate name (CN, DNS, email or URI SAN) admitted; repeatable; none admits every certificate the CA signed (env CHROMEMCP_NODE_ALLOW_CLIENTS, space-separated)")
@@ -203,8 +217,16 @@ func node(args []string) int {
 	if *certFile == "" || *keyFile == "" || *caFile == "" {
 		die(errors.New("a node needs -tls-cert, -tls-key and -client-ca: it speaks mutual TLS only"))
 	}
-	if *chromePath == "" {
-		die(errors.New("no Chrome found: set -chrome or CHROMEMCP_CHROME"))
+	if *chromePath == "" && !*exit {
+		die(errors.New("no Chrome found: set -chrome or CHROMEMCP_CHROME, or -exit for a node that needs none"))
+	}
+	if *exitTZ != "" {
+		if _, err := time.LoadLocation(*exitTZ); err != nil {
+			die(fmt.Errorf("-exit-timezone: %w", err))
+		}
+	}
+	if *exitLocale != "" && !localeRe.MatchString(*exitLocale) {
+		die(fmt.Errorf("-exit-locale %q: want a language tag such as en-AU", *exitLocale))
 	}
 	lo, hi, err := parsePortRange(*ports)
 	if err != nil {
@@ -228,6 +250,7 @@ func node(args []string) int {
 	ns, err := newNodeServer(&nodeConfig{
 		SessionsDir: *sessionsDir, Chrome: *chromePath, PortLow: lo, PortHigh: hi,
 		MaxRunning: max(*maxRunning, 1), MaxAge: *maxAge, DisableFeatures: disabled, AllowClients: allowed, Verbose: *verbose,
+		Exit: *exit, ExitInfo: exitInfo{Timezone: *exitTZ, Locale: *exitLocale},
 	})
 	if err != nil {
 		die(err)
@@ -245,7 +268,13 @@ func node(args []string) int {
 		die(err)
 	}
 	srv := &http.Server{Handler: ns.handler(), TLSConfig: tlsCfg, ReadHeaderTimeout: 30 * time.Second}
-	logf("node: HTTPS on %s; chrome %s; sessions in %s; DevTools ports %d-%d; at most %d running", ln.Addr(), *chromePath, *sessionsDir, lo, hi, ns.cfg.MaxRunning)
+	logf("node: HTTPS on %s", ln.Addr())
+	if *exit {
+		logf("node: an exit: connects to public addresses for the server's sessions")
+	}
+	if *chromePath != "" {
+		logf("node: chrome %s; sessions in %s; DevTools ports %d-%d; at most %d running", *chromePath, *sessionsDir, lo, hi, ns.cfg.MaxRunning)
+	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ServeTLS(ln, "", "") }()
 	select {
@@ -366,6 +395,10 @@ func (ns *nodeServer) handler() http.Handler {
 			nodeError(w, http.StatusForbidden, fmt.Errorf("certificate %q is not admitted", who))
 			return
 		}
+		if r.Method == http.MethodConnect {
+			ns.connect(w, r)
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -478,10 +511,15 @@ func (ns *nodeServer) running(id string) *nodeSession {
 func (ns *nodeServer) info(w http.ResponseWriter, r *http.Request) {
 	info := nodeInfo{Version: version, OS: hostOS, OSVersion: osVersion(), Arch: goArch(), MaxRunning: ns.cfg.MaxRunning, Running: []string{},
 		Features: []string{nodeFeatureExtensions}}
-	if v, err := ns.chromeVersion(); err == nil {
-		info.Chrome = v.Full
-	} else {
-		logf("node: %v", err)
+	if ns.cfg.Exit {
+		info.Exit = &ns.cfg.ExitInfo
+	}
+	if ns.cfg.Chrome != "" {
+		if v, err := ns.chromeVersion(); err == nil {
+			info.Chrome = v.Full
+		} else {
+			logf("node: %v", err)
+		}
 	}
 	ns.mu.Lock()
 	for id, s := range ns.sessions {
@@ -522,6 +560,10 @@ func (ns *nodeServer) launch(w http.ResponseWriter, r *http.Request, id string) 
 	var req nodeLaunchRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		nodeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if ns.cfg.Chrome == "" {
+		nodeError(w, http.StatusBadRequest, errors.New("this node has no Chrome: it is an exit only"))
 		return
 	}
 	if !req.Headless && hostOS != "darwin" {

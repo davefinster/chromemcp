@@ -70,6 +70,7 @@ type managerConfig struct {
 	KeysEverywhere bool
 	ViewBase       string        // base URL for the links this server hands out: live views and uploads
 	Nodes          []*nodeClient // machines that run sessions for devices this one cannot (remote.go)
+	Exits          []*exitNode   // places sessions may reach the internet from (exit.go)
 	Verbose        bool
 }
 
@@ -88,6 +89,7 @@ type sessionMeta struct {
 	Timezone string    `json:"timezone,omitempty"` // IANA zone Chrome runs in; "" is the server's
 	Locale   string    `json:"locale,omitempty"`   // Chrome's --lang; "" is the server's
 	Node     string    `json:"node,omitempty"`     // the node its Chrome runs on (remote.go); "" is this server
+	Exit     string    `json:"exit,omitempty"`     // the exit its traffic leaves through (exit.go); "" is directly
 	// NoPasskeys hides WebAuthn from the session's pages (passkeys.go).
 	NoPasskeys bool `json:"no_passkeys,omitempty"`
 	// Extensions are the extensions the session was started with
@@ -182,6 +184,7 @@ type session struct {
 	typer      *typist      // how this session types (typing.go), under mu
 	viewers    atomic.Int32 // open live-view connections
 	keyRelay   keyRelay     // security-key requests on their way to a live view (keys.go); its own lock
+	exit       *exitProxy   // Chrome's way to the internet, when that is an exit (exit.go), under mu
 	share      *shareSync   // the trading with a shared sign-in's jar while it runs (shared.go), under mu
 	lastUsed   atomic.Int64 // unix nanos; the meta's copy is written on park
 	// What the live view reads, kept outside s.mu, because an agent's action
@@ -356,6 +359,7 @@ type startOptions struct {
 	Device     string
 	Timezone   string
 	Locale     string
+	Exit       string
 	NoPasskeys bool
 	Extensions []string
 }
@@ -399,6 +403,21 @@ func (m *manager) start(ctx context.Context, o startOptions) (*session, error) {
 	if node == nil && o.Mode == modeHeadful && m.cfg.Xvnc == "" {
 		return nil, errors.New("headful sessions are unavailable on this server (no Xvnc); use mode \"headless\"")
 	}
+	if o.Exit != "" {
+		if node != nil {
+			return nil, fmt.Errorf("device %s runs on node %s, whose Chrome uses that machine's own connection; exit is for the devices this server runs itself, such as windows", dev.Name, node.name)
+		}
+		_, info, err := m.exit(ctx, o.Exit)
+		if err != nil {
+			return nil, err
+		}
+		if o.Timezone == "" {
+			o.Timezone = info.Timezone
+		}
+		if o.Locale == "" {
+			o.Locale = info.Locale
+		}
+	}
 	if o.Timezone != "" {
 		if _, err := time.LoadLocation(o.Timezone); err != nil {
 			return nil, fmt.Errorf("timezone %q: want an IANA zone such as Europe/London or Australia/Sydney", o.Timezone)
@@ -438,7 +457,7 @@ func (m *manager) start(ctx context.Context, o startOptions) (*session, error) {
 		ID: id, Label: o.Label, Mode: o.Mode, Identity: o.Identity,
 		Created: now, LastUsed: now, Width: o.Width, Height: o.Height,
 		Device: o.Device, Timezone: o.Timezone, Locale: o.Locale, NoPasskeys: o.NoPasskeys,
-		Extensions: o.Extensions,
+		Extensions: o.Extensions, Exit: o.Exit,
 	}}
 	if node != nil {
 		s.meta.Node = node.name
@@ -525,6 +544,9 @@ func (m *sessionMeta) deviceSuffix() string {
 	parts := []string{"device " + m.deviceName()}
 	if m.Node != "" {
 		parts = append(parts, "on node "+m.Node)
+	}
+	if m.Exit != "" {
+		parts = append(parts, "exit "+m.Exit)
 	}
 	if m.Timezone != "" {
 		parts = append(parts, "timezone "+m.Timezone)
@@ -882,6 +904,24 @@ func (s *session) launch(ctx context.Context) error {
 			return fmt.Errorf("device %s: %w", dev.Name, err)
 		}
 	}
+	// Asked for before anything starts: with the exit down there is no
+	// session, rather than one that reaches the internet some other way.
+	var exit *exitProxy
+	if s.meta.Exit != "" {
+		e, _, err := s.mgr.exit(ctx, s.meta.Exit)
+		if err != nil {
+			return err
+		}
+		if exit, err = startExitProxy(e); err != nil {
+			return err
+		}
+		e.fill()
+		defer func() {
+			if s.exit != exit { // it did not get as far as running
+				exit.close()
+			}
+		}()
+	}
 	var disp *display
 	if s.meta.Mode == modeHeadful && node == nil { // a node's headful window is the node's own
 		var err error
@@ -928,6 +968,11 @@ func (s *session) launch(ctx context.Context) error {
 	}
 	if s.meta.Timezone != "" {
 		l.Env = append(l.Env, "TZ="+s.meta.Timezone)
+	}
+	if exit != nil {
+		// Last, because Chrome obeys the last of a flag given twice, and
+		// -chrome-flag may name a proxy.
+		l.ExtraFlags = append(l.ExtraFlags, exit.flags()...)
 	}
 	if disp != nil {
 		l.Display = disp.Display()
@@ -994,7 +1039,7 @@ func (s *session) launch(ctx context.Context) error {
 	}
 	browserCtx, _ := chromedp.NewContext(allocCtx, opts...)
 
-	s.chrome, s.disp, s.emu = proc, disp, emu
+	s.chrome, s.disp, s.emu, s.exit = proc, disp, emu, exit
 	u := proc.wsURL()
 	s.cdpURL.Store(&u)
 	s.vnc.Store(disp)
@@ -1006,7 +1051,11 @@ func (s *session) launch(ctx context.Context) error {
 	s.setCurrent("")
 
 	connect := func() error {
-		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		wait := 20 * time.Second
+		if exit != nil {
+			wait = 45 * time.Second // its parked tabs load over a long way
+		}
+		cctx, cancel := context.WithTimeout(ctx, wait)
 		defer cancel()
 		// Connecting: Targets is the first call on the browser websocket.
 		if _, err := chromedp.Targets(browserCtx); err != nil {
@@ -1137,6 +1186,10 @@ func (s *session) park() {
 	}
 	if s.disp != nil {
 		s.disp.stop()
+	}
+	if s.exit != nil {
+		s.exit.close()
+		s.exit = nil
 	}
 	s.chrome, s.disp, s.emu, s.allocCtx, s.allocStop, s.browserCtx = nil, nil, nil, nil, nil, nil
 	s.cdpURL.Store(nil)
