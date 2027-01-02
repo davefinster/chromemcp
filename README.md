@@ -649,16 +649,20 @@ extensions=["1password"]` begins that.
   `extensions` among the `features` of `GET /v1/info`; `session_start
   extensions=` on an older node is refused.
 - **Opening it, in any view.** Chrome's toolbar is not always in the
-  picture, so every view has a button for each extension. The screencast
-  shows pages and no toolbar: there the button opens the extension's popup as
-  a tab. A headful session's display has the toolbar, until a site opens its
-  sign-in in a popup, whose window covers the display and has none: there the
-  button (at the foot of the left edge on the noVNC page, in the bar of the
-  view in a conversation) opens the extension in a small window on top, and
-  closing that window's tab goes back to the popup. At the screencast, its
-  other pages (a welcome page, an unlock prompt, a window it opens
-  to save a passkey) appear among the view's tabs. What it draws inside a
-  page, like the menu under a login field, is in the picture already.
+  picture, so every view has a button for each extension: in the bar, or on
+  the noVNC page at the foot of the left edge. It does what the toolbar's
+  button does (DevTools' `Extensions.triggerAction`). The popup that opens is
+  for the page in front, so a password manager can fill that page from it,
+  and going back to the page closes it. The screencast, which shows pages
+  and no toolbar, shows the popup as a tab.
+- **Where there is no toolbar,** Chrome refuses that. A site's sign-in popup
+  is such a window, and covers a headful session's display. There the
+  extension opens by itself, in a tab, or on a display in a small window on
+  top whose closing goes back to the sign-in. That will do to unlock it, but
+  it cannot see the page, and the view says so; what it draws inside the
+  page, like the menu under a login field, works there as anywhere.
+- **Its other pages** (a welcome page, an unlock prompt, a window it opens to
+  save a passkey) appear among the screencast's tabs.
 - **Updates.** A session's Chrome is normally started with
   `--disable-background-networking`, which also stops Chrome fetching
   extensions and their updates. A profile that holds an extension is started
@@ -1184,8 +1188,9 @@ trades once more. `TestStartExtensions`, `TestProfileExtensions` and
 a profile is found to hold one, and that an extension's page is neither
 adopted as a tab nor navigated to. `extview_test.go` loads a stand-in
 extension into running sessions and presses the views' buttons for it: one
-that arrives while the screencast is open, one opened over a site's sign-in
-popup at noVNC's page, and both kinds of the view in the conversation.
+that arrives while the screencast is open, one that fills the page it was
+opened on, one opened over a site's sign-in popup, and both kinds of the
+view in the conversation.
 `TestNodeCarriesExtensions` checks that an identity's extension is named for
 a node's Chrome. Installing a real extension is not in the suite: it needs
 the Web Store, and a Mac.

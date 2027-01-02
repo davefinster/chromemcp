@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,15 +28,23 @@ import (
 )
 
 // loadStandIn puts the stand-in, "Vault", into a running session and returns
-// its id.
+// its id. Its popup says which page it is for, and fills that page's field
+// when its button is pressed, which Chrome allows it only for a page it was
+// opened on from the toolbar.
 func loadStandIn(t *testing.T, ctx context.Context, cc *cdpConn) string {
 	t.Helper()
 	dir := t.TempDir()
 	for name, body := range map[string]string{
-		"manifest.json": `{"manifest_version": 3, "name": "Stand-in Vault", "short_name": "Vault", "version": "1.0",
+		"manifest.json": `{"manifest_version": 3, "name": "Stand-in Vault", "short_name": "Vault", "version": "1.0", "permissions": ["activeTab", "scripting"],
 			"action": {"default_popup": "popup/index.html"}, "background": {"service_worker": "bg.js"}}`,
 		"bg.js":            `self.addEventListener("install", () => {});`,
-		"popup/index.html": `<!doctype html><title>Vault popup</title><body style="background:#246;color:#fff;font:20px sans-serif"><h2>Vault is locked</h2><input id="pw" type="password" autofocus>`,
+		"popup/index.html": `<!doctype html><title>Vault popup</title><body style="background:#246;color:#fff;font:20px sans-serif"><h2>Vault is locked</h2><input id="pw" type="password" autofocus><button id="fill">Fill</button><p id="page"></p><script src="popup.js"></script>`,
+		"popup/popup.js": `const tab = chrome.tabs.query({active: true, currentWindow: true}).then(t => t[0]);
+			tab.then(t => { document.getElementById('page').textContent = t.url || 'unknown'; });
+			document.getElementById('fill').onclick = async () => {
+				await chrome.scripting.executeScript({target: {tabId: (await tab).id}, func: () => { document.querySelector('input').value = 'filled'; }});
+				window.close();
+			};`,
 	} {
 		os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755)
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
@@ -253,7 +262,7 @@ func TestExtensionOverSignInPopup(t *testing.T) {
 			w.Write([]byte(`<!doctype html><title>Sign in</title><h1>Sign in with Example</h1><input id="i" type="password" autofocus>`))
 			return
 		}
-		w.Write([]byte(`<!doctype html><title>Shop</title><h1>Shop</h1>`))
+		w.Write([]byte(`<!doctype html><title>Shop</title><h1>Shop</h1><input>`))
 	}))
 	defer site.Close()
 	s, err := mgr.start(ctx, startOptions{Device: nativeDevice, Mode: modeHeadful})
@@ -346,24 +355,172 @@ func TestExtensionOverSignInPopup(t *testing.T) {
 		t.Errorf("the sign-in popup was given %q", v)
 	}
 
-	// Pressed again, it is the same window; behind another, it comes back.
-	pageEval(t, ctx, cc, shop, `''`)
-	cc.call(ctx, "", "Target.activateTarget", map[string]any{"targetId": shop}, nil)
-	eventually(t, "had the main window in front", func() bool { return front(shop) })
-	at(chromedp.Click(button, chromedp.ByQuery))
-	eventually(t, "had the extension in front again", func() bool { return front(vault) })
-	if n := len(pagesAt(t, ctx, cc, popup)); n != 1 {
-		t.Errorf("%d windows of the extension", n)
+	if v := pageEval(t, ctx, cc, vault, "document.getElementById('page').textContent"); strings.Contains(v, "/signin") {
+		t.Errorf("the extension sees %s from a window of its own: the view says it cannot", v)
 	}
+
+	// Behind the sign-in popup, the same window comes back.
 	cc.call(ctx, "", "Target.activateTarget", map[string]any{"targetId": signin}, nil)
 	eventually(t, "had the sign-in popup in front", func() bool { return front(signin) })
 	at(chromedp.Click(button, chromedp.ByQuery))
 	eventually(t, "had the extension over the popup", func() bool { return front(vault) })
+	if n := len(pagesAt(t, ctx, cc, popup)); n != 1 {
+		t.Errorf("%d windows of the extension", n)
+	}
 
 	// Closed, it leaves the popup as it was.
 	cc.call(ctx, "", "Target.closeTarget", map[string]any{"targetId": vault}, nil)
 	eventually(t, "had the sign-in popup again", func() bool { return front(signin) })
 	shot("3-closed")
+
+	// In the main window, which has a toolbar, it is the toolbar's own popup,
+	// for the page there.
+	cc.call(ctx, "", "Target.activateTarget", map[string]any{"targetId": shop}, nil)
+	eventually(t, "had the main window in front", func() bool { return front(shop) })
+	at(chromedp.Click(button, chromedp.ByQuery))
+	fillFrom(t, ctx, cc, popup, shop, func() { shot("4-toolbar") })
+}
+
+// fillFrom has the extension's open popup fill the page it was opened for.
+func fillFrom(t *testing.T, ctx context.Context, cc *cdpConn, popup string, site target.ID, shown func()) {
+	t.Helper()
+	eventually(t, "opened the popup", func() bool { return len(pagesAt(t, ctx, cc, popup)) == 1 })
+	id := pagesAt(t, ctx, cc, popup)[0].TargetID
+	where := pageEval(t, ctx, cc, site, "location.href")
+	eventually(t, "had the popup see "+where, func() bool {
+		return pageEval(t, ctx, cc, id, "document.getElementById('page').textContent") == where
+	})
+	if shown != nil {
+		shown()
+	}
+	pageEval(t, ctx, cc, id, "(document.getElementById('fill').click(), '')")
+	eventually(t, "filled the page", func() bool { return pageEval(t, ctx, cc, site, "document.querySelector('input').value") == "filled" })
+	eventually(t, "closed the popup", func() bool { return len(pagesAt(t, ctx, cc, popup)) == 0 })
+}
+
+// At the screencast the button is the toolbar's too: the popup is for the
+// page that was shown, whichever tab that is, and the view goes back there
+// when it has closed. Where there is no toolbar it opens by itself, and the
+// view says what that means.
+func TestCastExtensionActsOnPage(t *testing.T) {
+	mgr := testChrome(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`<!doctype html><title>Page ` + r.URL.Path + `</title><input>`))
+	}))
+	defer site.Close()
+	s, err := mgr.start(ctx, startOptions{Device: nativeDevice})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = mgr.withTab(ctx, s.meta.ID, "", func(ctx context.Context, s *session, tb *tab) error {
+		return navigate(ctx, tb, site.URL+"/one", 20*time.Second)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc := sessionCDP(t, ctx, s)
+	popup := "chrome-extension://" + loadStandIn(t, ctx, cc) + "/popup/index.html"
+	// A second tab at the same address: only one of them is the page's.
+	cc.call(ctx, "", "Target.createTarget", map[string]any{"url": site.URL + "/one"}, nil)
+	eventually(t, "opened a second tab", func() bool { return len(pagesAt(t, ctx, cc, site.URL)) == 2 })
+
+	mgr.views = newViewTokens(time.Minute)
+	views := httptest.NewServer(newViewHandler(mgr, "/nonexistent"))
+	defer views.Close()
+	tok, _ := mgr.views.issue(s.meta.ID)
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(views.URL, "http")+"/view/"+tok+"/cast.ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	c.SetReadLimit(16 << 20)
+	var mu sync.Mutex
+	var current castTab
+	var exts int
+	var note string
+	go func() {
+		for {
+			_, data, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			var m struct {
+				T, Msg string
+				List   []extensionInfo
+				Tabs   []castTab
+			}
+			json.Unmarshal(data, &m)
+			mu.Lock()
+			switch m.T {
+			case "ext":
+				exts = len(m.List)
+			case "note":
+				note = m.Msg
+			case "tabs":
+				current = castTab{}
+				for _, tb := range m.Tabs {
+					if tb.Current {
+						current = tb
+					}
+				}
+			}
+			mu.Unlock()
+		}
+	}()
+	shows := func(what string, ok func(tb castTab) bool) {
+		t.Helper()
+		eventually(t, "showed "+what, func() bool { mu.Lock(); defer mu.Unlock(); return ok(current) })
+	}
+	send := func(in castIn) {
+		t.Helper()
+		b, _ := json.Marshal(in)
+		if err := c.Write(ctx, websocket.MessageText, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "offered the extension", func() bool { mu.Lock(); defer mu.Unlock(); return exts == 1 })
+	press := castIn{T: "ext", ID: strings.Split(popup, "/")[2]}
+	isPopup := func(tb castTab) bool { return tb.URL == popup }
+
+	for _, pg := range pagesAt(t, ctx, cc, site.URL) {
+		isPage := func(tb castTab) bool { return tb.ID == string(pg.TargetID) }
+		send(castIn{T: "tab", ID: string(pg.TargetID)})
+		shows("the page", isPage)
+		// Going back to the page closes the popup, as at any toolbar.
+		send(press)
+		shows("the popup", isPopup)
+		send(castIn{T: "tab", ID: string(pg.TargetID)})
+		shows("the page", isPage)
+		eventually(t, "closed the popup", func() bool { return len(pagesAt(t, ctx, cc, popup)) == 0 })
+		// Pressed twice, it is open once.
+		send(press)
+		shows("the popup", isPopup)
+		first := pagesAt(t, ctx, cc, popup)
+		send(press)
+		eventually(t, "opened the popup anew", func() bool {
+			now := pagesAt(t, ctx, cc, popup)
+			return len(now) == 1 && len(first) == 1 && now[0].TargetID != first[0].TargetID
+		})
+		shows("the popup", isPopup)
+		fillFrom(t, ctx, cc, popup, pg.TargetID, nil)
+		shows("the page after it", isPage)
+	}
+	mu.Lock()
+	if note != "" {
+		t.Errorf("the view says %q", note)
+	}
+	mu.Unlock()
+
+	// A site's sign-in popup has no toolbar.
+	pageEval(t, ctx, cc, pagesAt(t, ctx, cc, site.URL)[0].TargetID, `(window.open('/signin', 'p', 'width=500,height=600'), '')`)
+	shows("the sign-in popup", func(tb castTab) bool { return strings.HasSuffix(tb.URL, "/signin") })
+	send(press)
+	shows("the extension by itself", isPopup)
+	eventually(t, "said what that means", func() bool { mu.Lock(); defer mu.Unlock(); return note == extensionAlone("Vault") })
+	send(castIn{T: "closetab", ID: string(pagesAt(t, ctx, cc, popup)[0].TargetID)})
+	shows("the sign-in popup again", func(tb castTab) bool { return strings.HasSuffix(tb.URL, "/signin") })
 }
 
 // The view in the conversation has the button as soon as it shows anything,

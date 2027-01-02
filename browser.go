@@ -109,6 +109,15 @@ func (s *session) focus(ctx context.Context, t *tab) {
 	s.front = t.id
 }
 
+// frontMoved is for when a person at the live view may have put another tab
+// in front: the session's next action brings its own back (focus). It waits
+// for s.mu, which an agent's action holds for as long as it runs.
+func (s *session) frontMoved() {
+	s.mu.Lock()
+	s.front = ""
+	s.mu.Unlock()
+}
+
 // header is the first line of every result: where the agent is.
 func (s *session) header(ctx context.Context, t *tab) string {
 	var u, title string

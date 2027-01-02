@@ -283,9 +283,10 @@ const pasteJS = `function chromemcpPaste(isScreen, deliver) {
   document.body.append(sink, note);
   let back = null, timer = 0, hide = 0, pending = 0, held = [];
   const say = msg => {
-    if (!msg) return;
+    clearTimeout(hide);
+    if (!msg) { note.style.opacity = '0'; return; } // what it said is over
     note.textContent = msg; note.style.opacity = '1';
-    clearTimeout(hide); hide = setTimeout(() => { note.style.opacity = '0'; }, 4000);
+    hide = setTimeout(() => { note.style.opacity = '0'; }, Math.max(4000, msg.length * 60));
   };
   // Back to the screen, which keeps the keyboard.
   const restore = () => {

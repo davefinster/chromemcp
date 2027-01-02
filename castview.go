@@ -27,8 +27,10 @@ package main
 // for a security key is passed to the viewer's own browser (keys.go). And an
 // extension's pages are tabs here like any other -- its prompts, which open
 // as windows of their own, and its toolbar popup, which the view has a
-// button for in place of the toolbar it cannot show (extensions.go). One that
-// Chrome installs while the view is open gets its button then.
+// button for in place of the toolbar it cannot show (extensions.go). The
+// popup is for the page that was shown, and going back to that closes it, as
+// at any toolbar. An extension that Chrome installs while the view is open
+// gets its button then.
 
 import (
 	"bytes"
@@ -37,6 +39,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/jpeg"
 	"net/http"
@@ -91,12 +94,14 @@ type caster struct {
 	mu      sync.Mutex
 	target  target.ID
 	sid     target.SessionID
+	site    target.ID // the last page shown that is not an extension's
 	pages   map[target.ID]*target.Info
 	order   []target.ID // oldest first
 	lastErr string
 	exts    map[string]extensionInfo // the extensions offered as buttons, by id
 	listing bool                     // a listing of them is under way
 	relist  bool                     // and another is wanted after it
+	opening bool                     // one's popup is being opened
 	workers map[string]bool          // the extensions whose worker has been seen, by id; nil until the view has started
 }
 
@@ -273,17 +278,13 @@ func (v *caster) attach(id target.ID) error {
 	}
 	v.mu.Lock()
 	v.target, v.sid = id, res.SessionID
+	if p := v.pages[id]; p != nil && !extensionPage(p.URL) {
+		v.site = id
+	}
 	v.pace.clear()
 	v.mu.Unlock()
 	v.cc.send(v.ctx, res.SessionID, "Page.bringToFront", nil)
-	// The session's cached front tab is no longer in front; its next action
-	// brings its own tab back (session.focus). Off this goroutine: the
-	// session's lock is held for as long as an agent's action runs.
-	go func() {
-		v.s.mu.Lock()
-		v.s.front = ""
-		v.s.mu.Unlock()
-	}()
+	go v.s.frontMoved()
 	if err := v.cc.call(v.ctx, res.SessionID, "Page.startScreencast",
 		map[string]any{"format": "jpeg", "quality": 75, "everyNthFrame": 1}, nil); err != nil {
 		return fmt.Errorf("starting the screencast: %w", err)
@@ -343,13 +344,20 @@ func (v *caster) handle(m *cdproto.Message) {
 			return
 		}
 		v.mu.Lock()
-		if _, ok := v.pages[ev.TargetInfo.TargetID]; ok {
+		_, known := v.pages[ev.TargetInfo.TargetID]
+		if known {
 			v.pages[ev.TargetInfo.TargetID] = ev.TargetInfo
 		} else {
-			// A tab that began on one of Chrome's own pages and has left it.
+			// A tab that began on one of Chrome's own pages and has left it,
+			// or an extension's popup, which is no page until it has loaded.
 			v.addLocked(ev.TargetInfo)
 		}
+		_, isPage := v.pages[ev.TargetInfo.TargetID]
 		v.mu.Unlock()
+		if isPage && !known && extensionPage(ev.TargetInfo.URL) {
+			go v.attach(ev.TargetInfo.TargetID) // says so itself
+			return
+		}
 		v.sendTabs()
 	case "Target.targetDestroyed":
 		var ev target.EventTargetDestroyed
@@ -362,6 +370,9 @@ func (v *caster) handle(m *cdproto.Message) {
 		var next target.ID
 		if wasCurrent && len(v.order) > 0 {
 			next = v.order[len(v.order)-1]
+			if _, ok := v.pages[v.site]; ok {
+				next = v.site // what an extension's popup was opened for
+			}
 		}
 		if wasCurrent {
 			v.target, v.sid = "", ""
@@ -470,28 +481,65 @@ func (v *caster) sendExtensions() {
 	}
 }
 
-// openExtension shows an extension's toolbar popup as a tab: the tab it
-// already has, or a new one, which the view follows as it does any other.
+// openExtension opens an extension's toolbar popup for the page shown, or
+// the last one that was. The view follows the popup as it does any tab that
+// opens. Where there is no toolbar to open it from, it opens by itself: the
+// tab it already has, or a new one.
 func (v *caster) openExtension(id string) {
 	v.mu.Lock()
 	e, ok := v.exts[id]
-	var have target.ID
-	if ok {
+	site, current := v.site, v.target
+	if _, there := v.pages[site]; !there {
+		site = ""
+	}
+	busy := v.opening
+	v.opening = busy || ok
+	v.mu.Unlock()
+	if !ok {
+		v.note("That extension is not in this browser any more.")
+		return
+	}
+	if busy {
+		return
+	}
+	go func() {
+		defer func() {
+			v.mu.Lock()
+			v.opening = false
+			v.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(v.ctx, 15*time.Second)
+		defer cancel()
+		err := errors.New("there is no page to open it for")
+		if wsURL := v.s.cdpURL.Load(); wsURL != nil && site != "" {
+			// From a popup still open, back to the page first. The press
+			// closes that popup, and the view would then go back by itself,
+			// which closes the one that is opening.
+			if current != site {
+				v.attach(site)
+			}
+			err = pressExtension(ctx, *wsURL, e.ID, site)
+		}
+		if err == nil || v.ctx.Err() != nil {
+			return
+		}
+		logf("session %s: %s opens by itself: %v", v.s.meta.ID, e.Name, err)
+		var have target.ID
+		v.mu.Lock()
 		for _, tid := range v.order {
 			if strings.HasPrefix(v.pages[tid].URL, e.popupURL()) {
 				have = tid
 			}
 		}
-	}
-	v.mu.Unlock()
-	switch {
-	case !ok:
-		v.note("That extension is not in this browser any more.")
-	case have != "":
-		go v.attach(have)
-	default:
-		v.cc.send(v.ctx, "", "Target.createTarget", map[string]any{"url": e.popupURL()})
-	}
+		v.mu.Unlock()
+		if have != "" {
+			v.attach(have)
+		} else if err := v.cc.call(ctx, "", "Target.createTarget", map[string]any{"url": e.popupURL()}, nil); err != nil {
+			v.note(e.Name + " could not be opened: " + err.Error())
+			return
+		}
+		v.note(extensionAlone(e.Name))
+	}()
 }
 
 // input replays one of the viewer's actions on the tab it is showing.
@@ -771,8 +819,8 @@ body { display:flex; flex-direction:column }
       extsEl.replaceChildren(...m.list.map(x => {
         const b = document.createElement('button');
         b.className = 'tab ext'; b.textContent = x.name + (x.pending ? '…' : ''); b.disabled = !!x.pending;
-        b.title = x.pending ? 'Chrome has not finished installing ' + x.name : 'Open ' + x.name + ' (its toolbar popup, as a tab)';
-        b.onclick = () => { send({t: 'ext', id: x.id}); stage.focus(); };
+        b.title = x.pending ? 'Chrome has not finished installing ' + x.name : 'Open ' + x.name + ' for this page, as its toolbar button does';
+        b.onclick = () => { say(''); send({t: 'ext', id: x.id}); stage.focus(); };
         return b;
       }));
     }

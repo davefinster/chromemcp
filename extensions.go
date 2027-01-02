@@ -29,12 +29,18 @@ package main
 // Reaching one at the live view. Chrome's toolbar is not always in the
 // picture: a view of the page alone has none, and in a headful session a
 // site's sign-in popup covers the display with a window that has none
-// either. So every view has a button of its own per extension. Where the
-// view shows tabs, it opens the extension's popup as one (castview.go). On a
-// display it opens it in a small window over whatever is there
-// (openExtensionWindow), which closed again leaves that as it was: opened as
-// a tab, it would bring the main window up over the sign-in popup, with no
-// window manager to get the popup back.
+// either. So every view has a button of its own per extension, which does
+// what the toolbar's does (pressExtension): the popup is for the page in
+// front, which a password manager can then fill, and it closes when that
+// page is gone back to. A view that shows tabs shows it as one (castview.go).
+//
+// Chrome refuses that in a window with no toolbar. There the popup opens by
+// itself, as an ordinary tab, which will do to unlock a password manager but
+// not to have it fill the page: a popup in a tab takes that tab for the page.
+// On a display it gets a small window over whatever is there
+// (openExtensionWindow), which closed again leaves that as it was: in the
+// main window it would bring that up over the sign-in popup, with no window
+// manager to get the popup back.
 //
 // Updating. Chrome fetches extensions, and their updates, only when it may
 // use the network in the background, which launchChrome's command line
@@ -398,6 +404,116 @@ func listExtensions(ctx context.Context, cc *cdpConn) ([]extensionInfo, error) {
 	return out, nil
 }
 
+// pressExtension does what a click on an extension's toolbar button does, on
+// the tab that shows the page: the page comes to the front, its tab becomes
+// the one the extension may act on, and the popup opens over it. It fails in
+// a window with no toolbar, and on a Chrome too old to be asked.
+//
+// Chrome wants the tab, which is a target of its own and not the page's. A
+// tab names its page when asked to attach to what belongs to it, so each is
+// asked, on a connection made for this.
+func pressExtension(ctx context.Context, wsURL, id string, page target.ID) error {
+	cc, err := dialCDP(ctx, wsURL, logf)
+	if err != nil {
+		return err
+	}
+	defer cc.close()
+	found := make(chan target.SessionID, 1)
+	go cc.events(func(m *cdproto.Message) {
+		var ev target.EventAttachedToTarget
+		if m.Method != "Target.attachedToTarget" || m.SessionID == "" || json.Unmarshal(m.Params, &ev) != nil ||
+			ev.TargetInfo == nil || ev.TargetInfo.TargetID != page {
+			return
+		}
+		select {
+		case found <- m.SessionID:
+		default:
+		}
+	})
+	attach := func(t target.ID) (target.SessionID, error) {
+		var a struct {
+			SessionID target.SessionID `json:"sessionId"`
+		}
+		err := cc.call(ctx, "", "Target.attachToTarget", map[string]any{"targetId": t, "flatten": true}, &a)
+		return a.SessionID, err
+	}
+	sid, err := attach(page)
+	if err != nil {
+		return err
+	}
+	// The popup is for its window's front tab, whichever tab is named.
+	if err := cc.call(ctx, sid, "Page.bringToFront", nil, nil); err != nil {
+		return err
+	}
+	var res target.GetTargetsReturns
+	if err := cc.call(ctx, "", "Target.getTargets", map[string]any{"filter": []any{map[string]any{"type": "tab"}}}, &res); err != nil {
+		return err
+	}
+	tabs := map[target.SessionID]target.ID{}
+	for _, info := range res.TargetInfos {
+		sid, err := attach(info.TargetID)
+		if err != nil {
+			continue // closed meanwhile
+		}
+		tabs[sid] = info.TargetID
+		cc.send(ctx, sid, "Target.setAutoAttach", map[string]any{"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true})
+	}
+	select {
+	case sid := <-found:
+		return cc.call(ctx, "", "Extensions.triggerAction", map[string]any{"id": id, "targetId": tabs[sid]}, nil)
+	case <-time.After(5 * time.Second):
+		return errors.New("the page's tab was not found")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// frontPage returns the page a display shows in front, if that is a site's:
+// the one with the focus, or when none has it (the address bar may), the
+// only one in sight.
+func frontPage(ctx context.Context, cc *cdpConn) target.ID {
+	var res target.GetTargetsReturns
+	if err := cc.call(ctx, "", "Target.getTargets", nil, &res); err != nil {
+		return ""
+	}
+	var seen []target.ID
+	for _, info := range res.TargetInfos {
+		if info.Type != "page" || (internalTarget(info) && !extensionPage(info.URL)) {
+			continue
+		}
+		var a struct {
+			SessionID target.SessionID `json:"sessionId"`
+		}
+		if err := cc.call(ctx, "", "Target.attachToTarget", map[string]any{"targetId": info.TargetID, "flatten": true}, &a); err != nil {
+			continue
+		}
+		var at struct{ Focus, Seen bool }
+		pctx, cancel := context.WithTimeout(ctx, 3*time.Second) // a page stuck in a script
+		err := evalIsolated(pctx, cc, a.SessionID, info.TargetID, `({Focus: document.hasFocus(), Seen: document.visibilityState === 'visible'})`, &at)
+		cancel()
+		cc.send(ctx, "", "Target.detachFromTarget", map[string]any{"sessionId": a.SessionID})
+		switch {
+		case err != nil:
+		case at.Focus && extensionPage(info.URL):
+			return ""
+		case at.Focus:
+			return info.TargetID
+		case at.Seen && !extensionPage(info.URL):
+			seen = append(seen, info.TargetID)
+		}
+	}
+	if len(seen) == 1 {
+		return seen[0]
+	}
+	return ""
+}
+
+// extensionAlone is what to tell the person when an extension's popup could
+// only be opened by itself.
+func extensionAlone(name string) string {
+	return name + " opened by itself and cannot see the page. Unlock it here, then use its menu in the page's login fields."
+}
+
 // The window an extension's popup gets on a display: Chrome's largest popup,
 // with a window's top on it.
 const (
@@ -424,7 +540,8 @@ func openExtensionWindow(ctx context.Context, cc *cdpConn, e extensionInfo, w, h
 }
 
 // extensions serves the buttons of a view that shows a display:
-// GET /view/<tok>/ext lists the extensions, and a POST of one's id opens it.
+// GET /view/<tok>/ext lists the extensions, and a POST of one's id opens it;
+// its reply, if any, is for the person.
 func (h *viewHandler) extensions(w http.ResponseWriter, r *http.Request, sid string) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !viewRequest(w, r, http.MethodGet, http.MethodPost) {
@@ -466,11 +583,21 @@ func (h *viewHandler) extensions(w http.ResponseWriter, r *http.Request, sid str
 		return
 	}
 	s.touch()
+	go s.frontMoved()
+	if front := frontPage(ctx, cc); front != "" {
+		err := pressExtension(ctx, *wsURL, list[i].ID, front)
+		if err == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		logf("session %s: %s opens by itself: %v", sid, list[i].Name, err)
+	}
 	if err := openExtensionWindow(ctx, cc, list[i], s.meta.Width, s.meta.Height+headfulChromeHeight); err != nil {
 		http.Error(w, list[i].Name+" could not be opened: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	io.WriteString(w, extensionAlone(list[i].Name))
 }
 
 // extensionsViewJS puts the buttons on the noVNC page: small tabs at the foot
@@ -482,11 +609,11 @@ const extensionsViewJS = `function chromemcpExtensions(say) {
   Object.assign(box.style, {position: 'fixed', left: '0', bottom: '12px', zIndex: '9', display: 'flex', flexDirection: 'column', gap: '6px'});
   document.body.append(box);
   const open = x => fetch('ext', {method: 'POST', body: x.id, headers: {'Content-Type': 'text/plain; charset=utf-8'}})
-    .then(r => r.ok ? '' : r.text(), e => x.name + ' could not be opened: ' + e.message).then(say);
+    .then(r => r.text(), e => x.name + ' could not be opened: ' + e.message).then(say);
   const load = () => fetch('ext').then(r => r.ok ? r.json() : {list: []}).then(m => {
     box.replaceChildren(...m.list.filter(x => !x.pending).map(x => {
       const b = document.createElement('button'); b.type = 'button'; b.textContent = x.name;
-      b.title = 'Open ' + x.name + ' in a window of its own; close its tab to go back';
+      b.title = 'Open ' + x.name + ' for the page in front, as its toolbar button does';
       Object.assign(b.style, {writingMode: 'vertical-rl', minWidth: '0', margin: '0', padding: '10px 4px', border: '0', borderRadius: '0 6px 6px 0', cursor: 'pointer',
         background: 'rgb(83,99,122)', color: '#fff', font: '12px/1.3 system-ui, sans-serif', boxShadow: '0 1px 4px rgba(0,0,0,.4)'});
       b.addEventListener('mousedown', e => e.preventDefault());

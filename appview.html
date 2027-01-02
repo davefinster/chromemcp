@@ -299,16 +299,16 @@ function renderExts() {
     const b = document.createElement('button'); b.type = 'button'; b.className = 'line ext';
     b.textContent = name + (x.pending ? '…' : ''); b.disabled = !!x.pending;
     b.title = x.pending ? 'Chrome has not finished installing ' + name
-      : 'Open ' + name + (kind === 'rfb' ? ' in a window of its own; close its tab to go back' : ' (its toolbar popup, as a tab)');
+      : 'Open ' + name + ' for the page, as its toolbar button does';
     b.onclick = () => openExt(x);
     return b;
   }));
 }
 function openExt(x) {
   lastActivity = Date.now();
-  setControl(true);
+  setControl(true); say('');
   if (kind === 'rfb') {
-    extRequest({method: 'POST', body: x.id}).then(r => r.ok ? '' : r.text(), err => (x.name || 'The extension') + ' could not be opened: ' + err.message).then(say);
+    extRequest({method: 'POST', body: x.id}).then(r => r.text(), err => (x.name || 'The extension') + ' could not be opened: ' + err.message).then(say);
   } else send({t: 'ext', id: x.id});
   focusStage();
 }
