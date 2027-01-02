@@ -645,7 +645,10 @@ extensions=["1password"]` begins that.
   extensions along the same way, without being asked: Chrome on a Mac drops
   the ones in a profile that another machine wrote, but not what they had
   stored, so the one it installs again finds its account there, locked. The
-  view shows its button greyed until then. The node says it can with
+  view shows its button greyed until then, and `session_start` holds its
+  first page back for up to 20 s: Chrome runs an extension only in pages
+  loaded since it came on, so one opened sooner has to be reloaded before a
+  password manager can fill it. The node says it can with
   `extensions` among the `features` of `GET /v1/info`; `session_start
   extensions=` on an older node is refused.
 - **Opening it, in any view.** Chrome's toolbar is not always in the
@@ -663,6 +666,13 @@ extensions=["1password"]` begins that.
   page, like the menu under a login field, works there as anywhere.
 - **Its other pages** (a welcome page, an unlock prompt, a window it opens to
   save a passkey) appear among the screencast's tabs.
+- **Locking itself.** 1Password by default locks when the computer has been
+  idle for some hours. Chrome takes that from the machine's own keyboard and
+  mouse, which nobody touches on a Mac node, so there it locks again soon
+  after it is unlocked, whatever is done at the view. Auto-lock is a setting
+  of 1Password's own, and the owner's to change. On this server it takes
+  those hours on a headful session's display, and a headless Chrome on Linux
+  reports someone there.
 - **Updates.** A session's Chrome is normally started with
   `--disable-background-networking`, which also stops Chrome fetching
   extensions and their updates. A profile that holds an extension is started

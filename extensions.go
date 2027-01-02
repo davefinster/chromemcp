@@ -24,7 +24,10 @@ package main
 // deletes the extensions; what they had stored (1Password's account, still
 // locked) it leaves alone. So a node's session has the extensions its
 // identity holds named for install like ones asked for (session.go's start),
-// and each finds its own data again.
+// and each finds its own data again. Chrome runs an extension's scripts only
+// in pages loaded since it came on, so session_start waits a little for that
+// before it opens a page: in one that was first, a password manager shows
+// nothing in the login fields and has nothing to fill them with.
 //
 // Reaching one at the live view. Chrome's toolbar is not always in the
 // picture: a view of the page alone has none, and in a headful session a
@@ -334,6 +337,28 @@ func enableExtensions(ctx context.Context, wsURL string, names []string, logf fu
 		case <-time.After(2 * time.Second):
 		}
 	}
+}
+
+// extensionsWait is how long session_start holds the first page back for a
+// node's Chrome to install what the identity had.
+var extensionsWait = 20 * time.Second
+
+// waitExtensions reports whether the extensions a node's Chrome was to
+// install are on, waiting a while for it. It is for the session's start.
+func (s *session) waitExtensions(ctx context.Context) bool {
+	s.mu.Lock()
+	on := s.extsOn
+	s.mu.Unlock()
+	if on == nil {
+		return false
+	}
+	select {
+	case err := <-on:
+		return err == nil
+	case <-time.After(extensionsWait):
+	case <-ctx.Done():
+	}
+	return false
 }
 
 const listExtensionsJS = `new Promise(r => {

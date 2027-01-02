@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,10 +35,27 @@ import (
 // opened on from the toolbar.
 func loadStandIn(t *testing.T, ctx context.Context, cc *cdpConn) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir, _ := standIn(t)
+	var res struct {
+		ID string `json:"id"`
+	}
+	if err := cc.call(ctx, "", "Extensions.loadUnpacked", map[string]any{"path": dir}, &res); err != nil {
+		t.Skipf("this Chrome loads no extension over DevTools: %v", err)
+	}
+	return res.ID
+}
+
+// standIn writes the stand-in to a directory and returns that and the id it
+// will have, which Chrome makes from the directory's name. Its script marks
+// every page it runs in.
+func standIn(t *testing.T) (dir, id string) {
+	t.Helper()
+	dir = t.TempDir()
 	for name, body := range map[string]string{
 		"manifest.json": `{"manifest_version": 3, "name": "Stand-in Vault", "short_name": "Vault", "version": "1.0", "permissions": ["activeTab", "scripting"],
+			"content_scripts": [{"matches": ["<all_urls>"], "js": ["page.js"]}],
 			"action": {"default_popup": "popup/index.html"}, "background": {"service_worker": "bg.js"}}`,
+		"page.js":          `document.documentElement.dataset.vault = "here";`,
 		"bg.js":            `self.addEventListener("install", () => {});`,
 		"popup/index.html": `<!doctype html><title>Vault popup</title><body style="background:#246;color:#fff;font:20px sans-serif"><h2>Vault is locked</h2><input id="pw" type="password" autofocus><button id="fill">Fill</button><p id="page"></p><script src="popup.js"></script>`,
 		"popup/popup.js": `const tab = chrome.tabs.query({active: true, currentWindow: true}).then(t => t[0]);
@@ -51,13 +70,10 @@ func loadStandIn(t *testing.T, ctx context.Context, cc *cdpConn) string {
 			t.Fatal(err)
 		}
 	}
-	var res struct {
-		ID string `json:"id"`
+	for _, b := range sha256.Sum256([]byte(dir)) {
+		id += string([]byte{'a' + b>>4, 'a' + b&15})
 	}
-	if err := cc.call(ctx, "", "Extensions.loadUnpacked", map[string]any{"path": dir}, &res); err != nil {
-		t.Skipf("this Chrome loads no extension over DevTools: %v", err)
-	}
-	return res.ID
+	return dir, id[:32]
 }
 
 // sessionCDP is a DevTools connection of the test's own to a session.
@@ -571,11 +587,10 @@ func TestAppViewExtensions(t *testing.T) {
 	}
 }
 
-// A node's Chrome drops the extensions of an identity saved elsewhere, so
-// the session names them for it to install again, without being asked to.
-// (Chrome on Linux reads no such file, so here the view keeps saying that
-// the extension is on its way.)
-func TestNodeCarriesExtensions(t *testing.T) {
+// extensionNode is a manager with a node, this machine, for device "extnode",
+// and the node's directory of sessions.
+func extensionNode(t *testing.T) (*manager, string) {
+	t.Helper()
 	exe := defaultChrome()
 	if exe == "" || os.Getenv("CHROMEMCP_TEST_NO_CHROME") != "" {
 		t.Skip("no Chrome on PATH")
@@ -611,16 +626,32 @@ func TestNodeCarriesExtensions(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(mgr.shutdown)
+	return mgr, nodeDir
+}
+
+// identityWith saves an identity whose profile holds an extension.
+func identityWith(t *testing.T, mgr *manager, name, ext string) {
+	t.Helper()
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "profile", "Profile 1", "Extensions", ext, "8.12.50_0"), 0o700)
+	if _, err := mgr.identities.save(name, "", "s-1", "windows", dir, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A node's Chrome drops the extensions of an identity saved elsewhere, so
+// the session names them for it to install again, without being asked to.
+// (Chrome on Linux reads no such file, so here the view keeps saying that
+// the extension is on its way.)
+func TestNodeCarriesExtensions(t *testing.T) {
+	extensionsWait = 200 * time.Millisecond
+	t.Cleanup(func() { extensionsWait = 20 * time.Second })
+	mgr, nodeDir := extensionNode(t)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	id := knownExtensions["1password"]
-	for name, ext := range map[string]string{"with": id, "without": "Temp"} {
-		dir := t.TempDir()
-		os.MkdirAll(filepath.Join(dir, "profile", "Profile 1", "Extensions", ext, "8.12.50_0"), 0o700)
-		if _, err := mgr.identities.save(name, "", "s-1", "windows", dir, false); err != nil {
-			t.Fatal(err)
-		}
-	}
+	identityWith(t, mgr, "with", id)
+	identityWith(t, mgr, "without", "Temp")
 	app := &mcpApp{mgr: mgr}
 	start := func(identity string) (*session, string) {
 		t.Helper()
@@ -649,7 +680,7 @@ func TestNodeCarriesExtensions(t *testing.T) {
 	if !named(s) || len(s.meta.Extensions) != 1 {
 		t.Errorf("the identity's extension is not named for the node's Chrome: %v", s.meta.Extensions)
 	}
-	if !strings.Contains(words, "extensions (1password): part of the identity") || strings.Contains(words, "welcome tab") {
+	if !strings.Contains(words, "extensions (1password): part of the identity, still being installed") || strings.Contains(words, "welcome tab") {
 		t.Errorf("session_start says:\n%s", words)
 	}
 	mgr.views = newViewTokens(time.Minute)
@@ -659,5 +690,64 @@ func TestNodeCarriesExtensions(t *testing.T) {
 	code, body, _ := extRequest(t, "GET", views.URL+"/view/"+tok+"/ext", "")
 	if want := `{"list":[{"id":"` + id + `","name":"1Password","pending":true}]}`; code != 200 || body != want {
 		t.Errorf("the view's buttons: %d %s, want %s", code, body, want)
+	}
+}
+
+// The first page of such a session waits for the extension to be on. Chrome
+// gives a page loaded before that none of the extension's scripts, and then
+// 1Password could not fill GitHub's sign-in (2027-01-02).
+func TestNodeFirstPageHasExtensions(t *testing.T) {
+	mgr, _ := extensionNode(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	dir, id := standIn(t)
+	was := knownExtensions["1password"]
+	knownExtensions["1password"] = id
+	t.Cleanup(func() {
+		mgr.shutdown() // which still reads it
+		knownExtensions["1password"] = was
+	})
+	identityWith(t, mgr, "late", id)
+	var asked atomic.Int32
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		w.Write([]byte(`<!doctype html><title>Sign in</title><input>`))
+	}))
+	defer site.Close()
+	type started struct {
+		words string
+		err   error
+	}
+	done := make(chan started, 1)
+	go func() {
+		res, _, err := (&mcpApp{mgr: mgr}).sessionStart(ctx, nil, sessionStartIn{Device: "extnode", Identity: "late", URL: site.URL})
+		if err != nil {
+			done <- started{err: err}
+			return
+		}
+		done <- started{words: res.Content[0].(*mcp.TextContent).Text}
+	}()
+	eventually(t, "started the session", func() bool { l := mgr.list(); return len(l) == 1 && l[0].cdpURL.Load() != nil })
+	cc := sessionCDP(t, ctx, mgr.list()[0])
+	time.Sleep(time.Second)
+	if n := asked.Load(); n != 0 {
+		t.Errorf("the page was opened before the extension was on")
+	}
+	if err := cc.call(ctx, "", "Extensions.loadUnpacked", map[string]any{"path": dir}, nil); err != nil {
+		t.Skipf("this Chrome loads no extension over DevTools: %v", err)
+	}
+	r := <-done
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if !strings.Contains(r.words, "part of the identity, on, and signed in") {
+		t.Errorf("session_start says:\n%s", r.words)
+	}
+	pages := pagesAt(t, ctx, cc, site.URL)
+	if len(pages) != 1 {
+		t.Fatalf("%d pages of the site", len(pages))
+	}
+	if v := pageEval(t, ctx, cc, pages[0].TargetID, "document.documentElement.dataset.vault || 'none'"); v != "here" {
+		t.Errorf("the extension's script in the page: %s", v)
 	}
 }

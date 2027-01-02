@@ -800,8 +800,12 @@ func (a *mcpApp) sessionStart(ctx context.Context, req *mcp.CallToolRequest, in 
 		r.addf("session_view gives a person a live view of this browser.")
 	}
 	if len(s.carried) > 0 {
-		r.addf("extensions (%s): part of the identity. Chrome on the node installs them again, which takes up to a minute, and they keep what they were signed in to. "+
-			"A password manager starts locked: the owner unlocks it with its button at the live view (session_view).", strings.Join(s.carried, ", "))
+		state := "on, and signed in to what they were"
+		if !s.waitExtensions(ctx) {
+			state = "still being installed on the node, which can take a minute or two; a page opened before that has to be reloaded for them to work in it"
+		}
+		r.addf("extensions (%s): part of the identity, %s. "+
+			"A password manager starts locked: the owner unlocks it with its button at the live view (session_view).", strings.Join(s.carried, ", "), state)
 	}
 	if fresh := slices.DeleteFunc(slices.Clone(s.meta.Extensions), func(n string) bool { return slices.Contains(s.carried, n) }); len(fresh) > 0 {
 		names := strings.Join(fresh, ", ")

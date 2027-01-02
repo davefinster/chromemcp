@@ -187,6 +187,7 @@ type session struct {
 	exit       *exitProxy   // Chrome's way to the internet, when that is an exit (exit.go), under mu
 	share      *shareSync   // the trading with a shared sign-in's jar while it runs (shared.go), under mu
 	carried    []string     // the identity's extensions a node installs again, by name (extensions.go); set by start
+	extsOn     chan error   // yields once, when a node's Chrome has its extensions on, or why not (waitExtensions); under mu
 	lastUsed   atomic.Int64 // unix nanos; the meta's copy is written on park
 	// What the live view reads, kept outside s.mu, because an agent's action
 	// holds s.mu for as long as it runs. The live view must not wait on that
@@ -1136,11 +1137,15 @@ func (s *session) launch(ctx context.Context) error {
 	}
 	if node != nil && len(s.meta.Extensions) > 0 {
 		// Chrome on the node installs them in its own time, and leaves them
-		// off; nothing waits for that.
+		// off. Only a session's first page waits for that (waitExtensions).
+		on := make(chan error, 1)
+		s.extsOn = on
 		go func(id, wsURL string, names []string) {
 			ectx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
-			if err := enableExtensions(ectx, wsURL, names, logf); err != nil {
+			err := enableExtensions(ectx, wsURL, names, logf)
+			on <- err
+			if err != nil {
 				logf("session %s: extensions: %v", id, err)
 				return
 			}
