@@ -493,7 +493,7 @@ func TestKeysViewerNoVNC(t *testing.T) {
 }
 
 // Half of README.md's setup: the policy, without the switch Chrome needs
-// before 160 (or, from 160, without this origin in the list). The browser
+// before 161 (or, from 161, without this origin in the list). The browser
 // then reads a request to act for another site and refuses it. On
 // 2026-12-18 the view offered "Use this computer" all the same, and the
 // refusal went to Google's sign-in page as the answer to its passkey request.

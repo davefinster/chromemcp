@@ -545,10 +545,10 @@ and host of `-view-url` (or `-public-url`).
 
 | Chrome | what it needs |
 |---|---|
-| 160 and later | the policy `WebAuthenticationRemoteDesktopAllowedOrigins`, listing the view's origin |
-| before 160 | the policy `WebAuthenticationRemoteProxiedRequestsAllowed` set to true, and Chrome started with `--webauthn-remote-proxied-requests-allowed-additional-origin=https://chromemcp.example.com` |
+| 161 and later | the policy `WebAuthenticationRemoteDesktopAllowedOrigins`, listing the view's origin |
+| before 161 | the policy `WebAuthenticationRemoteProxiedRequestsAllowed` set to true, and Chrome started with `--webauthn-remote-proxied-requests-allowed-additional-origin=https://chromemcp.example.com` |
 
-Before 160 the list counts only in a profile that an organization manages
+Before 161 the list counts only in a profile that an organization manages
 from the cloud, which is why the older policy and the switch stand in for
 it. Chrome shows its "unsupported command-line flag" bar at each start for
 as long as the switch is there. Setting both policies covers both cases.
@@ -594,7 +594,7 @@ approve it in System Settings under Device Management:
 </plist>
 ```
 
-Then, until Chrome 160, quit Chrome and start it with the switch:
+Then, until Chrome 161, quit Chrome and start it with the switch:
 
 ```sh
 open -a "Google Chrome" --args --webauthn-remote-proxied-requests-allowed-additional-origin=https://chromemcp.example.com

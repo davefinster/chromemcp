@@ -638,10 +638,10 @@ const keysViewJS = `function chromemcpKeys(say) {
     const bar = el('div', 'position:fixed;left:0;right:0;bottom:16px;margin:0 auto;z-index:2147483646;box-sizing:border-box;width:fit-content;max-width:min(580px, calc(100vw - 32px));padding:14px 16px;border-radius:10px;background:#1e1e22;color:#e9e9e4;border:1px solid #33333a;box-shadow:0 12px 40px rgba(0,0,0,.5);font:13px/1.45 system-ui,sans-serif;user-select:text;-webkit-user-select:text');
     bar.id = 'chromemcp-keys-setup'; bar.setAttribute('role', 'note');
     bar.append(el('div', 'font-weight:600;margin-bottom:6px', 'Security keys will not pass through this browser yet'));
-    if (v >= 160) {
+    if (v >= 161) {
       bar.append(el('div', 'margin-bottom:10px', 'Its policy lets a page pass them, but not this one. The policy WebAuthenticationRemoteDesktopAllowedOrigins must list ' + location.origin + '; chrome://policy shows what Chrome took.'));
     } else {
-      bar.append(el('div', 'margin-bottom:8px', 'Its policy lets a page pass them, but not this one. Before Chrome 160 it must also be started with this switch, after being quit completely (chrome://version shows the command line it has):'));
+      bar.append(el('div', 'margin-bottom:8px', 'Its policy lets a page pass them, but not this one. Before Chrome 161 it must also be started with this switch, after being quit completely (chrome://version shows the command line it has):'));
       bar.append(el('code', 'display:block;margin-bottom:10px;padding:6px 8px;border-radius:6px;background:#101014;word-break:break-all;user-select:all;-webkit-user-select:all', '--webauthn-remote-proxied-requests-allowed-additional-origin=' + location.origin));
     }
     bar.append(el('div', 'color:#9a9a94;margin-bottom:10px', 'Until then a page that asks for a key gets the remote browser\'s own prompt.'));
