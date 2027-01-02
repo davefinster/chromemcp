@@ -49,6 +49,13 @@ func TestProfileExtensions(t *testing.T) {
 	if !profileHasExtensions(dir3) {
 		t.Error("an extension installed in Profile 1 is one")
 	}
+	if got := profileExtensions(dir3); len(got) != 1 || got[0] != "1password" {
+		t.Errorf("the extensions in Profile 1: %v", got)
+	}
+	// Named for install is not installed.
+	if got := profileExtensions(dir); len(got) != 0 {
+		t.Errorf("the extensions of a profile that only names one: %v", got)
+	}
 	if err := writeExternalExtensions(dir, []string{"nope"}); err == nil {
 		t.Error("an unknown extension: want error")
 	}

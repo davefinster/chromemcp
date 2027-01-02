@@ -18,6 +18,24 @@ package main
 // switch, on a tab nobody sees. The file stays in the profile: Chrome
 // removes an extension whose file has gone.
 //
+// Carrying one to a node. Chrome on a Mac trusts a profile's list of
+// extensions only if that machine signed it. In a profile saved on this
+// server nothing did, so Chrome there starts by resetting the list, and then
+// deletes the extensions; what they had stored (1Password's account, still
+// locked) it leaves alone. So a node's session has the extensions its
+// identity holds named for install like ones asked for (session.go's start),
+// and each finds its own data again.
+//
+// Reaching one at the live view. Chrome's toolbar is not always in the
+// picture: a view of the page alone has none, and in a headful session a
+// site's sign-in popup covers the display with a window that has none
+// either. So every view has a button of its own per extension. Where the
+// view shows tabs, it opens the extension's popup as one (castview.go). On a
+// display it opens it in a small window over whatever is there
+// (openExtensionWindow), which closed again leaves that as it was: opened as
+// a tab, it would bring the main window up over the sign-in popup, with no
+// window manager to get the popup back.
+//
 // Updating. Chrome fetches extensions, and their updates, only when it may
 // use the network in the background, which launchChrome's command line
 // otherwise forbids. A profile with an extension gets a Chrome that may
@@ -37,6 +55,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -53,6 +73,12 @@ import (
 // by the name an agent gives: their Chrome Web Store ids.
 var knownExtensions = map[string]string{
 	"1password": "aeblfdkhhhdcdjpifhhbdiojplfjncoa",
+}
+
+// extensionLabels are their names as a person knows them, for a view to
+// show before Chrome has the extension to ask.
+var extensionLabels = map[string]string{
+	"1password": "1Password",
 }
 
 // webStoreUpdateURL is where Chrome fetches a store extension from.
@@ -103,6 +129,22 @@ var errExtensionPage = errors.New("a browser extension's own pages are the owner
 // extensionPage reports whether the URL is an extension's own page.
 func extensionPage(u string) bool { return strings.HasPrefix(u, "chrome-extension://") }
 
+// profileExtensions returns the known extensions installed in the profile,
+// by name: in any of its profiles, as for profileHasExtensions.
+func profileExtensions(profileDir string) []string {
+	var names []string
+	for _, n := range knownExtensionNames() {
+		dirs, _ := filepath.Glob(filepath.Join(profileDir, "*", "Extensions", knownExtensions[n]))
+		for _, d := range dirs {
+			if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+				names = append(names, n)
+				break
+			}
+		}
+	}
+	return names
+}
+
 // profileHasExtensions reports whether the profile holds an extension, or
 // names one for Chrome to install.
 func profileHasExtensions(profileDir string) bool {
@@ -151,6 +193,28 @@ type extensionInfo struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	Popup string `json:"-"` // the popup's path within the extension
+	// Pending says Chrome has yet to install it, so there is nothing to open.
+	Pending bool `json:"pending,omitempty"`
+}
+
+func (e extensionInfo) popupURL() string { return "chrome-extension://" + e.ID + "/" + e.Popup }
+
+// withPending adds to a listing the extensions a node's session is to have
+// and its Chrome has not installed yet.
+func (s *session) withPending(list []extensionInfo) []extensionInfo {
+	if list == nil {
+		list = []extensionInfo{} // JSON's [], not null
+	}
+	if s.meta.Node == "" {
+		return list // installed by the owner, from Chrome's own prompt
+	}
+	for _, n := range s.meta.Extensions {
+		id := knownExtensions[n]
+		if !slices.ContainsFunc(list, func(e extensionInfo) bool { return e.ID == id }) {
+			list = append(list, extensionInfo{ID: id, Name: extensionLabels[n], Pending: true})
+		}
+	}
+	return list
 }
 
 // hiddenTab is a tab of Chrome's that no window shows and that is not a
@@ -333,3 +397,107 @@ func listExtensions(ctx context.Context, cc *cdpConn) ([]extensionInfo, error) {
 	}
 	return out, nil
 }
+
+// The window an extension's popup gets on a display: Chrome's largest popup,
+// with a window's top on it.
+const (
+	extensionWindowW = 800
+	extensionWindowH = 600 + headfulChromeHeight
+)
+
+// openExtensionWindow shows an extension's popup on a headful session's
+// display, w by h: the window it already has, brought to the front, or a new
+// one over whatever is there, at the right, where its icon would be.
+func openExtensionWindow(ctx context.Context, cc *cdpConn, e extensionInfo, w, h int) error {
+	var res target.GetTargetsReturns
+	if err := cc.call(ctx, "", "Target.getTargets", nil, &res); err != nil {
+		return err
+	}
+	for _, info := range res.TargetInfos {
+		if info.Type == "page" && strings.HasPrefix(info.URL, e.popupURL()) {
+			return cc.call(ctx, "", "Target.activateTarget", map[string]any{"targetId": info.TargetID}, nil)
+		}
+	}
+	ww, wh := min(extensionWindowW, w), min(extensionWindowH, h)
+	return cc.call(ctx, "", "Target.createTarget", map[string]any{"url": e.popupURL(), "newWindow": true,
+		"left": w - ww, "top": min(headfulChromeHeight, h-wh), "width": ww, "height": wh}, nil)
+}
+
+// extensions serves the buttons of a view that shows a display:
+// GET /view/<tok>/ext lists the extensions, and a POST of one's id opens it.
+func (h *viewHandler) extensions(w http.ResponseWriter, r *http.Request, sid string) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !viewRequest(w, r, http.MethodGet, http.MethodPost) {
+		return
+	}
+	s, err := h.mgr.get(sid)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	wsURL := s.cdpURL.Load() // not s.mu: an agent may be waiting for this sign-in
+	if wsURL == nil {
+		http.Error(w, "the session is parked; any browser tool resumes it, then reload this page", http.StatusConflict)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	cc, err := dialCDP(ctx, *wsURL, logf)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer cc.close()
+	go cc.events(func(*cdproto.Message) {})
+	list, err := listExtensions(ctx, cc)
+	if err != nil {
+		http.Error(w, "the extensions could not be listed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	if r.Method == http.MethodGet {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"list": s.withPending(list)})
+		return
+	}
+	id, _ := io.ReadAll(io.LimitReader(r.Body, 64))
+	i := slices.IndexFunc(list, func(e extensionInfo) bool { return e.ID == string(id) })
+	if i < 0 {
+		http.Error(w, "That extension is not in this browser any more.", http.StatusNotFound)
+		return
+	}
+	s.touch()
+	if err := openExtensionWindow(ctx, cc, list[i], s.meta.Width, s.meta.Height+headfulChromeHeight); err != nil {
+		http.Error(w, list[i].Name+" could not be opened: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// extensionsViewJS puts the buttons on the noVNC page: small tabs at the foot
+// of its left edge, clear of noVNC's own panel, which opens from the middle
+// of that edge and is open when the page loads. A press leaves the keyboard
+// with the screen, for the password that follows.
+const extensionsViewJS = `function chromemcpExtensions(say) {
+  const box = document.createElement('div'); box.id = 'chromemcp_exts';
+  Object.assign(box.style, {position: 'fixed', left: '0', bottom: '12px', zIndex: '9', display: 'flex', flexDirection: 'column', gap: '6px'});
+  document.body.append(box);
+  const open = x => fetch('ext', {method: 'POST', body: x.id, headers: {'Content-Type': 'text/plain; charset=utf-8'}})
+    .then(r => r.ok ? '' : r.text(), e => x.name + ' could not be opened: ' + e.message).then(say);
+  const load = () => fetch('ext').then(r => r.ok ? r.json() : {list: []}).then(m => {
+    box.replaceChildren(...m.list.filter(x => !x.pending).map(x => {
+      const b = document.createElement('button'); b.type = 'button'; b.textContent = x.name;
+      b.title = 'Open ' + x.name + ' in a window of its own; close its tab to go back';
+      Object.assign(b.style, {writingMode: 'vertical-rl', minWidth: '0', margin: '0', padding: '10px 4px', border: '0', borderRadius: '0 6px 6px 0', cursor: 'pointer',
+        background: 'rgb(83,99,122)', color: '#fff', font: '12px/1.3 system-ui, sans-serif', boxShadow: '0 1px 4px rgba(0,0,0,.4)'});
+      b.addEventListener('mousedown', e => e.preventDefault());
+      b.addEventListener('click', () => {
+        const c = document.querySelector('#noVNC_container canvas'); if (c) c.focus({preventScroll: true});
+        open(x);
+      });
+      return b;
+    }));
+  }, () => {});
+  load();
+  // One installed since, from the store in this very view.
+  window.addEventListener('focus', () => { if (!box.children.length) load(); });
+}`

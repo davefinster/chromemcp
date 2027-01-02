@@ -186,6 +186,7 @@ type session struct {
 	keyRelay   keyRelay     // security-key requests on their way to a live view (keys.go); its own lock
 	exit       *exitProxy   // Chrome's way to the internet, when that is an exit (exit.go), under mu
 	share      *shareSync   // the trading with a shared sign-in's jar while it runs (shared.go), under mu
+	carried    []string     // the identity's extensions a node installs again, by name (extensions.go); set by start
 	lastUsed   atomic.Int64 // unix nanos; the meta's copy is written on park
 	// What the live view reads, kept outside s.mu, because an agent's action
 	// holds s.mu for as long as it runs. The live view must not wait on that
@@ -468,6 +469,24 @@ func (m *manager) start(ctx context.Context, o startOptions) (*session, error) {
 		if err := m.identities.seed(o.Identity, s.dir); err != nil {
 			os.RemoveAll(dir)
 			return nil, fmt.Errorf("seeding profile from identity %q: %w", o.Identity, err)
+		}
+	}
+	if node != nil && o.Identity != "" {
+		// The identity's own extensions, which a node's Chrome drops and
+		// has to install again (extensions.go). Without one the session is
+		// still of use, so a node that cannot is no reason to refuse it.
+		if held := profileExtensions(s.profileDir()); len(held) > 0 {
+			if info, err := node.getInfo(ctx, 0); err != nil || !slices.Contains(info.Features, nodeFeatureExtensions) {
+				logf("session %s: identity %s holds %s, which node %s cannot install: %v", id, o.Identity, strings.Join(held, ", "), node.name, err)
+			} else {
+				s.carried = held
+				for _, n := range held {
+					if !slices.Contains(o.Extensions, n) {
+						o.Extensions = append(o.Extensions, n)
+					}
+				}
+				s.meta.Extensions = o.Extensions
+			}
 		}
 	}
 	if node != nil && len(o.Extensions) > 0 {

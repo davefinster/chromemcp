@@ -96,6 +96,8 @@ button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke
 .seg { display: inline-flex; border: 1px solid var(--line2); border-radius: var(--rs); overflow: hidden; flex: none; }
 .seg button { border: 0; border-radius: 0; height: 26px; font-size: var(--font-text-xs-size, 12px); }
 .seg button[aria-pressed=true] { background: var(--line2); }
+#exts { display: inline-flex; gap: 4px; flex: none; }
+#exts button { font-size: var(--font-text-xs-size, 12px); border-style: dashed; }
 [hidden] { display: none !important; }
 
 /* ---- the tabs, for the view of the page alone ---- */
@@ -108,7 +110,6 @@ button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke
 .tab.cur .name { color: var(--fg); }
 .tab .x { width: 22px; padding: 0; justify-content: center; color: var(--fg3); }
 .tab .x svg { width: 12px; height: 12px; }
-#tabs .ext { height: 26px; font-size: var(--font-text-xs-size, 12px); border-style: dashed; margin-left: 4px; }
 
 /* ---- the screen ---- */
 #stage { position: relative; background: var(--stage); outline: none; overflow: hidden; height: 300px; }
@@ -144,6 +145,7 @@ button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke
     <button id="fwd" class="icon" title="Forward" aria-label="Forward" hidden><svg viewBox="0 0 16 16"><path d="m6 3 5 5-5 5"/></svg></button>
     <button id="reload" class="icon" title="Reload" aria-label="Reload" hidden><svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.6-3.7M13 3v3h-3"/></svg></button>
     <form id="where" autocomplete="off"><input id="url" readonly spellcheck="false" autocapitalize="off" autocorrect="off" inputmode="url" aria-label="Address" value=""></form>
+    <span id="exts" hidden></span>
     <span id="kinds" class="seg" role="group" aria-label="What to show" hidden>
       <button id="kRfb" type="button" aria-pressed="false" title="The whole browser window: its tabs, address bar and dialogs">Window</button>
       <button id="kCast" type="button" aria-pressed="false" title="The page alone">Page</button>
@@ -280,12 +282,49 @@ function paint() {
   $('big').setAttribute('aria-label', $('big').title);
   $('bigPath').setAttribute('d', full ? 'M13.5 6.5h-4v-4M2.5 9.5h4v4M9.5 6.5 14 2M6.5 9.5 2 14' : 'M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9');
   hintEl.textContent = coarse() ? 'Tap to take control' : 'Click to take control';
+  renderExts();
   renderTabs();
 }
+
+// The browser's toolbar is not always in the picture: a view of the page
+// alone has none, nor has a window showing a site's sign-in popup. So each
+// extension has a button here, in every view and before control is taken: a
+// password manager to unlock is often what the view was opened for.
+function renderExts() {
+  const el = $('exts'), show = state === 'live' && exts.length > 0;
+  el.hidden = !show;
+  if (!show) return;
+  el.replaceChildren(...exts.map(x => {
+    const name = x.name || 'Extension';
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'line ext';
+    b.textContent = name + (x.pending ? '…' : ''); b.disabled = !!x.pending;
+    b.title = x.pending ? 'Chrome has not finished installing ' + name
+      : 'Open ' + name + (kind === 'rfb' ? ' in a window of its own; close its tab to go back' : ' (its toolbar popup, as a tab)');
+    b.onclick = () => openExt(x);
+    return b;
+  }));
+}
+function openExt(x) {
+  lastActivity = Date.now();
+  setControl(true);
+  if (kind === 'rfb') {
+    extRequest({method: 'POST', body: x.id}).then(r => r.ok ? '' : r.text(), err => (x.name || 'The extension') + ' could not be opened: ' + err.message).then(say);
+  } else send({t: 'ext', id: x.id});
+  focusStage();
+}
+// The whole display's buttons are asked for; the page's come with it.
+const extRequest = o => fetch(ticket.base + '/ext', {...o, headers: {'Content-Type': 'text/plain; charset=utf-8', 'X-Chromemcp-View': 'app'}});
+async function loadExts(my) {
+  let m = null;
+  try { const r = await extRequest({}); if (r.ok) m = await r.json(); } catch (_) {}
+  if (my !== epoch || !m) return;
+  takeExts(m.list); paint();
+}
+const takeExts = list => { exts = (Array.isArray(list) ? list : []).filter(x => x && x.id); };
 const coarse = () => !!(ctx.deviceCapabilities && ctx.deviceCapabilities.touch) || (window.matchMedia && matchMedia('(pointer: coarse)').matches);
 
 function renderTabs() {
-  const show = state === 'live' && kind === 'cast' && (tabs.length > 1 || (control && (ctx.displayMode === 'fullscreen' || exts.length > 0)));
+  const show = state === 'live' && kind === 'cast' && (tabs.length > 1 || (control && ctx.displayMode === 'fullscreen'));
   if (tabsEl.hidden === show) { tabsEl.hidden = !show; layout(); }
   if (!show) return;
   const svg = d => '<svg viewBox="0 0 16 16"><path d="' + d + '"/></svg>';
@@ -309,14 +348,6 @@ function renderTabs() {
     p.innerHTML = svg('M8 3v10M3 8h10');
     p.onclick = () => send({t: 'newtab'});
     tabsEl.append(p);
-    // The toolbar a view of the page alone cannot show: a button for each
-    // extension, which opens its popup as a tab.
-    for (const x of exts) {
-      const b = document.createElement('button'); b.type = 'button'; b.className = 'line ext';
-      b.textContent = x.name || 'Extension'; b.title = 'Open ' + (x.name || 'the extension') + ' (its toolbar popup, as a tab)';
-      b.onclick = () => { send({t: 'ext', id: x.id}); focusStage(); };
-      tabsEl.append(b);
-    }
   }
 }
 
@@ -501,7 +532,7 @@ function connectCast(my) {
     if (typeof e.data !== 'string') { lastActivity = Date.now(); draw(e.data, w, my); return; }
     let m; try { m = JSON.parse(e.data); } catch (_) { return; }
     if (m.t === 'tabs') { tabs = m.tabs || []; paint(); }
-    else if (m.t === 'ext') { exts = (Array.isArray(m.list) ? m.list : []).filter(x => x && x.id); paint(); }
+    else if (m.t === 'ext') { takeExts(m.list); paint(); }
     else if (m.t === 'paste') { if (pendingPaste) { pendingPaste(m.msg); pendingPaste = null; } else say(m.msg); }
     else if (m.t === 'copy') { toClipboard(m.text); }
     else if (m.t === 'note') { say(m.msg); }
@@ -548,7 +579,7 @@ async function connectRFB(my) {
   r.background = 'transparent';
   r.addEventListener('connect', () => {
     if (rfb !== r) return;
-    live(my); measureRFB();
+    live(my); measureRFB(); loadExts(my);
     // Each update of the display counts as something happening.
     const d = r._display;
     if (d && typeof d.flip === 'function') { const flip = d.flip.bind(d); d.flip = (...a) => { lastActivity = Date.now(); return flip(...a); }; }

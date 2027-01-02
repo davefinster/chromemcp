@@ -557,7 +557,7 @@ func (a *mcpApp) register(s *mcp.Server) {
 			"Any session has one; a headful one is what to start for a login, since it looks like an ordinary browser to the site. " +
 			"A security key or passkey that a page asks for is offered to the owner in the view and answered by their own browser and key, " +
 			"if that browser has been set up for it (the view says so when it has not); a password manager extension in the session answers " +
-			"passkeys itself, and its prompts and popup are tabs of the view. Without either, the request is the session Chrome's own dialog, " +
+			"passkeys itself, and every view has a button that opens it, to unlock it. Without either, the request is the session Chrome's own dialog, " +
 			"which no view can show: if a sign-in stalls on one, start again with disable_passkeys=true so the site offers its other methods. " +
 			"The link expires; ask again for a new one." + viewInChat,
 		Annotations: acts("Live-view link"),
@@ -799,14 +799,18 @@ func (a *mcpApp) sessionStart(ctx context.Context, req *mcp.CallToolRequest, in 
 	if s.meta.Mode == modeHeadful {
 		r.addf("session_view gives a person a live view of this browser.")
 	}
-	if len(s.meta.Extensions) > 0 {
-		names := strings.Join(s.meta.Extensions, ", ")
+	if len(s.carried) > 0 {
+		r.addf("extensions (%s): part of the identity. Chrome on the node installs them again, which takes up to a minute, and they keep what they were signed in to. "+
+			"A password manager starts locked: the owner unlocks it with its button at the live view (session_view).", strings.Join(s.carried, ", "))
+	}
+	if fresh := slices.DeleteFunc(slices.Clone(s.meta.Extensions), func(n string) bool { return slices.Contains(s.carried, n) }); len(fresh) > 0 {
+		names := strings.Join(fresh, ", ")
 		if s.meta.Node != "" {
 			r.addf("extensions (%s): Chrome is installing them and they will be on within a minute, each opening its own welcome tab. "+
 				"Those tabs, and the buttons the live view has for each extension, are the owner's: give them session_view to sign in to the extension, then identity_save.", names)
 		} else {
 			if in.URL == "" {
-				in.URL = extensionStoreURL(s.meta.Extensions[0])
+				in.URL = extensionStoreURL(fresh[0])
 			}
 			r.addf("extensions (%s): the owner installs them at the live view (session_view), with Add to Chrome on each extension's "+
 				"Chrome Web Store page and then Chrome's own \"Add extension\" prompt, signs in to the extension there, and identity_save keeps it. "+

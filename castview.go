@@ -27,7 +27,8 @@ package main
 // for a security key is passed to the viewer's own browser (keys.go). And an
 // extension's pages are tabs here like any other -- its prompts, which open
 // as windows of their own, and its toolbar popup, which the view has a
-// button for in place of the toolbar it cannot show (extensions.go).
+// button for in place of the toolbar it cannot show (extensions.go). One that
+// Chrome installs while the view is open gets its button then.
 
 import (
 	"bytes"
@@ -95,6 +96,8 @@ type caster struct {
 	lastErr string
 	exts    map[string]extensionInfo // the extensions offered as buttons, by id
 	listing bool                     // a listing of them is under way
+	relist  bool                     // and another is wanted after it
+	workers map[string]bool          // the extensions whose worker has been seen, by id; nil until the view has started
 }
 
 // cast serves the view's websocket.
@@ -197,8 +200,10 @@ func (v *caster) start(current target.ID) error {
 		return fmt.Errorf("listing tabs: %w", err)
 	}
 	v.mu.Lock()
+	v.workers = map[string]bool{}
 	for _, info := range res.TargetInfos {
 		v.addLocked(info)
+		v.newWorkerLocked(info) // these are in the listing that follows
 	}
 	pick := current
 	if _, ok := v.pages[pick]; !ok && len(v.order) > 0 {
@@ -222,6 +227,22 @@ func (v *caster) addLocked(info *target.Info) {
 		v.order = append(v.order, info.TargetID)
 	}
 	v.pages[info.TargetID] = info
+}
+
+// newWorkerLocked reports whether the target is the background worker of an
+// extension not seen before: one installed or turned on just now, as a
+// node's Chrome does in the session's first minute. A worker stops and
+// starts all the time, so each extension counts once.
+func (v *caster) newWorkerLocked(info *target.Info) bool {
+	if info == nil || info.Type != "service_worker" || !extensionPage(info.URL) || v.workers == nil {
+		return false
+	}
+	id, _, _ := strings.Cut(strings.TrimPrefix(info.URL, "chrome-extension://"), "/")
+	if v.workers[id] {
+		return false
+	}
+	v.workers[id] = true
+	return true
 }
 
 func (v *caster) removeLocked(id target.ID) {
@@ -303,6 +324,7 @@ func (v *caster) handle(m *cdproto.Message) {
 		_, known := v.pages[ev.TargetInfo.TargetID]
 		v.addLocked(ev.TargetInfo)
 		_, isPage := v.pages[ev.TargetInfo.TargetID]
+		worker := v.newWorkerLocked(ev.TargetInfo)
 		v.mu.Unlock()
 		// A tab that opens while someone is watching is almost always the
 		// one they need to see: a sign-in popup, a link opened in a new tab,
@@ -312,7 +334,7 @@ func (v *caster) handle(m *cdproto.Message) {
 		}
 		// An extension showing a page of its own may have just been
 		// installed or turned on.
-		if isPage && !known && extensionPage(ev.TargetInfo.URL) {
+		if worker || (isPage && !known && extensionPage(ev.TargetInfo.URL)) {
 			go v.sendExtensions()
 		}
 	case "Target.targetInfoChanged":
@@ -398,36 +420,54 @@ func (v *caster) sendTabs() {
 
 // sendExtensions tells the viewer which extensions it can open the popup
 // of. Asking Chrome takes a moment and a hidden tab or two, so it is done
-// beside the view, and once at a time.
+// beside the view, and once at a time: asked again meanwhile, it looks again
+// after, since what it is asked about may have come too late for this look.
 func (v *caster) sendExtensions() {
 	v.mu.Lock()
 	if v.listing {
+		v.relist = true
 		v.mu.Unlock()
 		return
 	}
 	v.listing = true
 	v.mu.Unlock()
-	ctx, cancel := context.WithTimeout(v.ctx, 20*time.Second)
-	list, err := listExtensions(ctx, v.cc)
-	cancel()
-	v.mu.Lock()
-	v.listing = false
-	if err == nil {
-		v.exts = map[string]extensionInfo{}
-		for _, e := range list {
-			v.exts[e.ID] = e
+	for tries := 1; ; {
+		ctx, cancel := context.WithTimeout(v.ctx, 20*time.Second)
+		list, err := listExtensions(ctx, v.cc)
+		cancel()
+		if err != nil {
+			// Once may be a browser busy starting. More is a Chrome too old
+			// for a hidden tab, or one going away: no buttons.
+			if tries++; tries <= 3 && v.ctx.Err() == nil {
+				select {
+				case <-v.ctx.Done():
+				case <-time.After(2 * time.Second):
+				}
+				continue
+			}
+			if v.ctx.Err() == nil {
+				logf("session %s: the live view has no extension buttons: %v", v.s.meta.ID, err)
+			}
 		}
+		v.mu.Lock()
+		if err == nil {
+			v.exts = map[string]extensionInfo{}
+			for _, e := range list {
+				v.exts[e.ID] = e
+			}
+		}
+		again := v.relist && v.ctx.Err() == nil
+		v.relist, v.listing = false, again
+		v.mu.Unlock()
+		if err == nil {
+			b, _ := json.Marshal(map[string]any{"t": "ext", "list": v.s.withPending(list)})
+			v.ws.Write(v.ctx, websocket.MessageText, b)
+		}
+		if !again {
+			return
+		}
+		tries = 1
 	}
-	v.mu.Unlock()
-	if err != nil {
-		// A Chrome too old for a hidden tab, or one going away: no buttons.
-		return
-	}
-	if list == nil {
-		list = []extensionInfo{}
-	}
-	b, _ := json.Marshal(map[string]any{"t": "ext", "list": list})
-	v.ws.Write(v.ctx, websocket.MessageText, b)
 }
 
 // openExtension shows an extension's toolbar popup as a tab: the tab it
@@ -437,9 +477,8 @@ func (v *caster) openExtension(id string) {
 	e, ok := v.exts[id]
 	var have target.ID
 	if ok {
-		u := "chrome-extension://" + e.ID + "/" + e.Popup
 		for _, tid := range v.order {
-			if strings.HasPrefix(v.pages[tid].URL, u) {
+			if strings.HasPrefix(v.pages[tid].URL, e.popupURL()) {
 				have = tid
 			}
 		}
@@ -451,7 +490,7 @@ func (v *caster) openExtension(id string) {
 	case have != "":
 		go v.attach(have)
 	default:
-		v.cc.send(v.ctx, "", "Target.createTarget", map[string]any{"url": "chrome-extension://" + e.ID + "/" + e.Popup})
+		v.cc.send(v.ctx, "", "Target.createTarget", map[string]any{"url": e.popupURL()})
 	}
 }
 
@@ -671,13 +710,16 @@ const castPageHTML = `<!doctype html>
 html, body { margin:0; height:100%%; background:var(--bg); color:var(--fg);
   font:13px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
 body { display:flex; flex-direction:column }
-#bar { display:flex; gap:6px; align-items:center; padding:6px 8px; background:var(--bar); border-bottom:1px solid var(--line); overflow-x:auto }
+#bar { display:flex; gap:6px; align-items:center; padding:6px 8px; background:var(--bar); border-bottom:1px solid var(--line) }
+#tabs { display:flex; gap:6px; min-width:0; overflow-x:auto; scrollbar-width:none }
+#tabs .tab { flex:none }
 #bar .tab { max-width:220px; padding:4px 10px; border:1px solid var(--line); border-radius:6px; background:none; color:var(--dim);
   font:inherit; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer }
 #bar .tab.cur { color:var(--fg); border-color:var(--accent) }
 #bar .ext { border-style:dashed; color:var(--fg) }
-#exts { display:flex; gap:6px }
-#status { margin-left:auto; color:var(--dim); white-space:nowrap; padding-left:8px }
+#bar .ext:disabled { color:var(--dim); cursor:default }
+#exts { display:flex; gap:6px; flex:none }
+#status { margin-left:auto; flex:none; color:var(--dim); white-space:nowrap; padding-left:8px }
 #stage { flex:1; min-height:0; display:flex; align-items:center; justify-content:center; outline:none }
 #screen { max-width:100%%; max-height:100%%; cursor:default; user-select:none; -webkit-user-drag:none }
 #stage:focus-visible #screen { box-shadow:0 0 0 2px var(--accent) }
@@ -728,7 +770,8 @@ body { display:flex; flex-direction:column }
       // opens its popup as a tab.
       extsEl.replaceChildren(...m.list.map(x => {
         const b = document.createElement('button');
-        b.className = 'tab ext'; b.textContent = x.name; b.title = 'Open ' + x.name + ' (its toolbar popup, as a tab)';
+        b.className = 'tab ext'; b.textContent = x.name + (x.pending ? '…' : ''); b.disabled = !!x.pending;
+        b.title = x.pending ? 'Chrome has not finished installing ' + x.name : 'Open ' + x.name + ' (its toolbar popup, as a tab)';
         b.onclick = () => { send({t: 'ext', id: x.id}); stage.focus(); };
         return b;
       }));

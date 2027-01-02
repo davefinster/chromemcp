@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -112,7 +113,8 @@ func focusedPage(ctx context.Context, cc *cdpConn) (target.SessionID, *focusStat
 		return "", nil, err
 	}
 	for _, info := range res.TargetInfos {
-		if info.Type != "page" || internalTarget(info) {
+		// An extension's page too: the person may be unlocking it.
+		if info.Type != "page" || (internalTarget(info) && !extensionPage(info.URL)) {
 			continue
 		}
 		var a struct {
@@ -155,35 +157,46 @@ func pasteInto(ctx context.Context, cc *cdpConn, sid target.SessionID, f *focusS
 	return msg, nil
 }
 
-// paste serves the noVNC view's POST /view/<tok>/paste: the body is the
-// text, the reply is what to tell the person, whatever the status.
-func (h *viewHandler) paste(w http.ResponseWriter, r *http.Request, sid string) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+// viewRequest checks a request a view makes of its own, beside its
+// websocket, and answers it if it is not to go on: a browser's question
+// before one from another origin, a method not served, a page that is no view.
+func viewRequest(w http.ResponseWriter, r *http.Request, methods ...string) bool {
 	// The view as an app (appview.go) is a page of its host's origin, not
-	// this one. Its post carries a header of its own, which a browser lets
+	// this one. Its request carries a header of its own, which a browser lets
 	// a page of another origin send only after asking here first -- so a
 	// form on some other site, which asks nothing, still cannot post.
 	if r.Header.Get("Origin") != "" {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Add("Vary", "Origin")
 	}
+	allow := strings.Join(methods, ", ")
 	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Methods", http.MethodPost)
+		w.Header().Set("Access-Control-Allow-Methods", allow)
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+pasteAppHeader)
 		w.Header().Set("Access-Control-Max-Age", "600")
 		w.WriteHeader(http.StatusNoContent)
-		return
+		return false
 	}
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		http.Error(w, "POST the text to paste", http.StatusMethodNotAllowed)
-		return
+	if !slices.Contains(methods, r.Method) {
+		w.Header().Set("Allow", allow)
+		http.Error(w, allow+" only", http.StatusMethodNotAllowed)
+		return false
 	}
-	// Only a view posts here. A page elsewhere could not know the token,
-	// but a browser that says where a request came from is believed.
+	// A page elsewhere could not know the token, but a browser that says
+	// where a request came from is believed.
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && r.Header.Get(pasteAppHeader) == "" {
-		http.Error(w, "Nothing was pasted: the request did not come from the live view", http.StatusForbidden)
+		http.Error(w, "Refused: the request did not come from the live view", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+// paste serves the noVNC view's POST /view/<tok>/paste: the body is the
+// text, the reply is what to tell the person, whatever the status.
+func (h *viewHandler) paste(w http.ResponseWriter, r *http.Request, sid string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if !viewRequest(w, r, http.MethodPost) {
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, pasteMax))
@@ -235,10 +248,11 @@ func (h *viewHandler) vncPage(w http.ResponseWriter, r *http.Request) {
 	}
 	page := string(b)
 	if i := strings.LastIndex(page, "</body>"); i >= 0 {
-		page = page[:i] + "<script>\n" + pasteJS + "\n" + keysViewJS + `
-chromemcpKeys(chromemcpPaste(t => t instanceof HTMLCanvasElement && !!t.closest('#noVNC_container'),
+		page = page[:i] + "<script>\n" + pasteJS + "\n" + keysViewJS + "\n" + extensionsViewJS + `
+const chromemcpSay = chromemcpPaste(t => t instanceof HTMLCanvasElement && !!t.closest('#noVNC_container'),
   text => fetch('paste', {method: 'POST', body: text, headers: {'Content-Type': 'text/plain; charset=utf-8'}})
-    .then(r => r.text(), e => 'Nothing was pasted: ' + e.message)));
+    .then(r => r.text(), e => 'Nothing was pasted: ' + e.message));
+chromemcpKeys(chromemcpSay); chromemcpExtensions(chromemcpSay);
 </script>
 ` + page[i:]
 	} else {

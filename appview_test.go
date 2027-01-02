@@ -294,6 +294,8 @@ const appStateJS = `(() => {
     screen: {x: s.left, y: s.top, w: s.width, h: s.height}, remote: {w: c.width, h: c.height}, ink,
     rfb: rc ? (r => ({w: rc.width, h: rc.height, x: r.left, y: r.top, cw: r.width, ch: r.height}))(rc.getBoundingClientRect()) : null,
     shown: {done: vis('done'), back: vis('back'), kinds: vis('kinds'), act: vis('act'), big: vis('big'), tabs: vis('tabs'), kbd: vis('kbd')},
+    extAt: $('exts').hidden ? null : (r => ({x: r.left + r.width / 2, y: r.top + r.height / 2}))($('exts').firstChild.getBoundingClientRect()),
+    exts: $('exts').hidden ? '' : [...$('exts').children].map(b => b.textContent).join('|'),
     tabs: document.querySelectorAll('#tabs .tab').length, theme: document.documentElement.dataset.theme || '',
     note: [...document.querySelectorAll('[role=status]')].filter(e => e.id !== 'status').map(e => e.textContent).join('|'),
     focus: document.activeElement ? document.activeElement.id : ''};
@@ -353,14 +355,14 @@ type appHarness struct {
 }
 
 type appState struct {
-	State, Control, Kind, URL, Title, Msg, Status, Note, Focus, Theme string
-	Full                                                              bool
-	Height                                                            float64
-	Ink, Tabs                                                         int
-	Screen                                                            struct{ X, Y, W, H float64 }
-	Remote                                                            struct{ W, H float64 }
-	RFB                                                               *struct{ W, H, X, Y, CW, CH float64 } `json:"rfb"`
-	Shown                                                             struct{ Done, Back, Kinds, Act, Big, Tabs, Kbd bool }
+	State, Control, Kind, URL, Title, Msg, Status, Note, Focus, Theme, Exts string
+	Full                                                                    bool
+	Height                                                                  float64
+	Ink, Tabs                                                               int
+	Screen                                                                  struct{ X, Y, W, H float64 }
+	Remote                                                                  struct{ W, H float64 }
+	RFB                                                                     *struct{ W, H, X, Y, CW, CH float64 } `json:"rfb"`
+	Shown                                                                   struct{ Done, Back, Kinds, Act, Big, Tabs, Kbd bool }
 }
 
 // newAppBase is a session showing a page, and the server around it with
@@ -440,6 +442,14 @@ func newAppBase(t *testing.T, ctx context.Context, mgr *manager, mode, novnc str
 func newAppHarness(t *testing.T, ctx context.Context, mgr *manager, mode, novnc string, tools []string) *appHarness {
 	t.Helper()
 	h := newAppBase(t, ctx, mgr, mode, novnc, tools)
+	h.openHost()
+	return h
+}
+
+// openHost opens this file's own host page on a view of the session.
+func (h *appHarness) openHost() {
+	t, ctx := h.t, h.ctx
+	t.Helper()
 	appv, s := h.appv, h.s
 
 	// The app's document, from an origin that is neither the host page's
@@ -480,7 +490,6 @@ func newAppHarness(t *testing.T, ctx context.Context, mgr *manager, mode, novnc 
 	t.Cleanup(host.Close)
 
 	h.open(host.URL)
-	return h
 }
 
 // open starts the Chrome a person would be at and opens a host's page in
@@ -644,7 +653,7 @@ func (h *appHarness) shot(name string) {
 			if err != nil {
 				return err
 			}
-			return os.WriteFile(filepath.Join(h.shots, h.t.Name()+"-"+name+".png"), b, 0o644)
+			return os.WriteFile(filepath.Join(h.shots, strings.ReplaceAll(h.t.Name(), "/", "-")+"-"+name+".png"), b, 0o644)
 		}))
 	})
 }

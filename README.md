@@ -641,11 +641,22 @@ extensions=["1password"]` begins that.
   Chrome installs the extension itself: a file in the profile's `External
   Extensions` directory names the Web Store's update URL, Chrome fetches the
   extension at startup, and the server turns it on from a tab nobody sees.
-  It takes under a minute. The node says it can with `extensions` among the
-  `features` of `GET /v1/info`; an older node is refused.
-- **Using it at the screencast view.** A toolbar is not a page, so the view
-  has a button for each extension, which opens the extension's popup as a
-  tab. Its other pages (a welcome page, an unlock prompt, a window it opens
+  It takes under a minute. An identity saved on this server brings its
+  extensions along the same way, without being asked: Chrome on a Mac drops
+  the ones in a profile that another machine wrote, but not what they had
+  stored, so the one it installs again finds its account there, locked. The
+  view shows its button greyed until then. The node says it can with
+  `extensions` among the `features` of `GET /v1/info`; `session_start
+  extensions=` on an older node is refused.
+- **Opening it, in any view.** Chrome's toolbar is not always in the
+  picture, so every view has a button for each extension. The screencast
+  shows pages and no toolbar: there the button opens the extension's popup as
+  a tab. A headful session's display has the toolbar, until a site opens its
+  sign-in in a popup, whose window covers the display and has none: there the
+  button (at the foot of the left edge on the noVNC page, in the bar of the
+  view in a conversation) opens the extension in a small window on top, and
+  closing that window's tab goes back to the popup. At the screencast, its
+  other pages (a welcome page, an unlock prompt, a window it opens
   to save a passkey) appear among the view's tabs. What it draws inside a
   page, like the menu under a login field, is in the picture already.
 - **Updates.** A session's Chrome is normally started with
@@ -723,7 +734,9 @@ What the view does:
   as the page alone, a screencast, and since there is then no browser window
   around it the view has its own: back, forward, reload, an address bar, tabs
   to pick, open and close. A session that has both can be switched between
-  them.
+  them. In both, the bar has a button for each extension
+  ([a password manager](#a-password-manager-in-the-session)), there while
+  still watching; pressing it takes control as well.
 - **The clipboard, both ways.** Paste is the link's paste (above). Copy
   comes back to the viewer's own clipboard: from a view of the page alone,
   what is selected in it at Ctrl+C (Cmd+C on a Mac), read by the server and
@@ -1169,8 +1182,13 @@ from it, a change in one running session reaches the other, and a park
 trades once more. `TestStartExtensions`, `TestProfileExtensions` and
 `TestExtensionTabsAreNotTheSessions` cover what `extensions` accepts, where
 a profile is found to hold one, and that an extension's page is neither
-adopted as a tab nor navigated to. Installing a real extension is not in the
-suite: it needs the Web Store.
+adopted as a tab nor navigated to. `extview_test.go` loads a stand-in
+extension into running sessions and presses the views' buttons for it: one
+that arrives while the screencast is open, one opened over a site's sign-in
+popup at noVNC's page, and both kinds of the view in the conversation.
+`TestNodeCarriesExtensions` checks that an identity's extension is named for
+a node's Chrome. Installing a real extension is not in the suite: it needs
+the Web Store, and a Mac.
 
 ## Licence
 

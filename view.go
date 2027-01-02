@@ -128,6 +128,9 @@ func (h *viewHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "paste": // the noVNC page's (paste.go)
 		h.paste(w, r, sid)
 		return
+	case "ext": // the extensions' buttons, where a display is shown (extensions.go)
+		h.extensions(w, r, sid)
+		return
 	}
 	if !h.ok {
 		http.Error(w, "noVNC is not installed on this server", http.StatusNotFound)
